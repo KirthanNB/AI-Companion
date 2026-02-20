@@ -19,7 +19,7 @@
     "gemini",
     "elevenlabs"
   ],
-  "author": "Kirthan N B",
+  "author": "Kirthan NB & Rohith M",
   "license": "MIT",
   "devDependencies": {
     "electron": "^28.0.0",
