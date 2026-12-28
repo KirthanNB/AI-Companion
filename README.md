@@ -173,9 +173,9 @@ Working with AI finally feels *alive*, not transactional.
 
 Glitch uses a **hybrid multimodal agent architecture**:
 
-- 🧠 **Brain** — Google Gemini 2.0 Flash (chat + vision)
-- 👁️ **Vision** — Screen understanding via screenshots
-- 🎤 **Voice** — ElevenLabs (low-latency TTS)
+- 🧠 **Brain** — Google Gemini (Live API + multimodal vision)
+- 👁️ **Vision** — Screen understanding via deduplicated JPEG screenshots
+- 🎤 **Voice** — Gemini Live native audio (low-latency bidirectional TTS/STT)
 - 🤖 **Automation** — nut.js (mouse, keyboard, OS control)
 - 🖥️ **UI Soul** — Electron + PixiJS (desktop overlay)
 
@@ -188,7 +188,6 @@ Glitch uses a **hybrid multimodal agent architecture**:
 - [Node.js](https://nodejs.org/) (v16 or higher)
 - [Python](https://www.python.org/downloads/) (v3.8 or higher) — Required for mouse/keyboard automation
 - **Google Gemini API Key** ([Get it here](https://aistudio.google.com/app/apikey))
-- **ElevenLabs API Key** ([Get it here](https://elevenlabs.io/))
 
 ### Installation
 
@@ -212,8 +211,10 @@ Glitch uses a **hybrid multimodal agent architecture**:
     Create a `.env` file in the root directory (copy `.env.example`):
     ```env
     GOOGLE_API_KEY=your_gemini_key
-    ELEVEN_API_KEY=your_elevenlabs_key
-    ELEVEN_VOICE_ID=your_voice_id
+    # Optional overrides:
+    # GEMINI_LIVE_MODEL=gemini-2.5-flash-native-audio-preview-12-2025
+    # GEMINI_AGENT_MODEL=gemini-2.5-flash
+    # GEMINI_VOICE_NAME=Puck
     ```
 
 5.  **Run the application**

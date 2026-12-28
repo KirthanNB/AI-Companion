@@ -1,7 +1,7 @@
 {
   "name": "ai-companion",
   "version": "1.1.0",
-  "description": "AI Desktop Companion with Gemini and ElevenLabs",
+  "description": "AI Desktop Companion powered by Gemini Live",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -17,7 +17,7 @@
     "companion",
     "electron",
     "gemini",
-    "elevenlabs"
+    "gemini-live"
   ],
   "author": "Kirthan NB & Rohith M",
   "license": "MIT",

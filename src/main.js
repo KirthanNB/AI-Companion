@@ -125,8 +125,7 @@ function createMainWindow() {
 
   console.log('🚀 AI Companion Started!');
   console.log('📍 Environment loaded:', {
-    hasGeminiKey: !!process.env.GOOGLE_API_KEY,
-    hasElevenLabsKey: !!process.env.ELEVEN_API_KEY
+    hasGeminiKey: !!process.env.GOOGLE_API_KEY
   });
 
   // Grant permissions for voice/mic
@@ -242,7 +241,11 @@ function getGameAgent() {
         },
         cleanCapture,
         (text) => {
-          // Speaker: Send to all windows for TTS
+          // Prefer active Gemini Live voice for a single consistent voice;
+          // fall back to renderer system TTS only when Live is inactive.
+          if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.speakText(text)) {
+            return;
+          }
           BrowserWindow.getAllWindows().forEach(win => {
             win.webContents.send('agent-speak', text);
           });
@@ -300,6 +303,52 @@ ipcMain.handle('capture-clean', async (event, options = { width: 1024, height: 5
   }
   return null;
 });
+
+// Retain at most MAX_VISION_FILES timestamped captures on disk
+function pruneVisionFiles(visionDir) {
+  try {
+    const { MAX_VISION_FILES } = require('../config/apiConfig');
+    const maxFiles = MAX_VISION_FILES || 20;
+    const files = fs.readdirSync(visionDir)
+      .filter(f => /\.(jpg|jpeg|png)$/i.test(f) && f !== 'latest_vision_capture.jpg')
+      .map(f => ({ name: f, mtime: fs.statSync(path.join(visionDir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+
+    for (const old of files.slice(maxFiles)) {
+      fs.unlinkSync(path.join(visionDir, old.name));
+    }
+  } catch (err) {
+    console.warn('Vision pruning skipped:', err.message);
+  }
+}
+
+async function createProjectWorkflow({ name, description, projectType }) {
+  const ProjectScaffoldService = require('./services/ProjectScaffoldService');
+  const scaffoldService = new ProjectScaffoldService();
+
+  const detectedType = projectType || scaffoldService.detectProjectType(description || name);
+  const result = scaffoldService.createProject(name, detectedType, description);
+
+  if (!result.success) {
+    return { success: false, error: result.error };
+  }
+
+  console.log('✅ Project created at:', result.projectPath);
+
+  const EnhancedAutomation = require('./services/EnhancedAutomationService');
+  const automation = new EnhancedAutomation();
+
+  console.log('📂 Opening in VS Code...');
+  const vscodeResult = await automation.openProjectInVSCode(result.projectPath);
+
+  return {
+    success: true,
+    projectPath: result.projectPath,
+    projectType: detectedType,
+    message: `Project "${name}" created and opened in VS Code with AI assistant ready!`,
+    vscodeResult
+  };
+}
 
 // Extracted logic for reusability
 async function handlePerformAction(event, action) {
@@ -411,6 +460,14 @@ async function handlePerformAction(event, action) {
       return await handleShellAction(action);
     }
 
+    if (action.type === 'project') {
+      return await createProjectWorkflow({
+        name: action.name,
+        description: action.description || '',
+        projectType: action.projectType || null
+      });
+    }
+
     return "Unknown action";
   } catch (error) {
     console.error('Automation failed:', error);
@@ -425,36 +482,7 @@ ipcMain.handle('perform-action', handlePerformAction);
 ipcMain.handle('create-project', async (event, { name, description, projectType }) => {
   try {
     console.log('🚀 Creating project:', name, projectType);
-
-    const ProjectScaffoldService = require('./services/ProjectScaffoldService');
-    const scaffoldService = new ProjectScaffoldService();
-
-    // Auto-detect project type if not provided
-    const detectedType = projectType || scaffoldService.detectProjectType(description || name);
-
-    // Create the project
-    const result = scaffoldService.createProject(name, detectedType, description);
-
-    if (!result.success) {
-      return { success: false, error: result.error };
-    }
-
-    console.log('✅ Project created at:', result.projectPath);
-
-    // Open in VS Code and trigger AI
-    const EnhancedAutomation = require('./services/EnhancedAutomationService');
-    const automation = new EnhancedAutomation();
-
-    console.log('📂 Opening in VS Code...');
-    const vscodeResult = await automation.openProjectInVSCode(result.projectPath);
-
-    return {
-      success: true,
-      projectPath: result.projectPath,
-      projectType: detectedType,
-      message: `Project "${name}" created and opened in VS Code with AI assistant ready!`,
-      vscodeResult
-    };
+    return await createProjectWorkflow({ name, description, projectType });
   } catch (error) {
     console.error('Project creation failed:', error);
     return { success: false, error: error.message };
@@ -517,12 +545,14 @@ ipcMain.on('audio-input-chunk', (event, chunk) => {
 });
 
 let visionInterval = null;
+let lastVisionFingerprint = null;
 
 function stopBackgroundServices() {
   if (visionInterval) {
     clearInterval(visionInterval);
     visionInterval = null;
   }
+  lastVisionFingerprint = null;
   if (geminiLiveInstance) {
     try {
       if (geminiLiveInstance.isActive) geminiLiveInstance.stop();
@@ -549,23 +579,41 @@ ipcMain.on('vision-mode-changed', (event, isActive) => {
        console.log("👁️ Vision Mode Activated");
        if (visionInterval) clearInterval(visionInterval);
        
-       // Start Vision Loop (Every 2 seconds)
+       // Start Vision Loop (Every 2 seconds, deduplicated by pixel fingerprint)
+       lastVisionFingerprint = null;
        visionInterval = setInterval(async () => {
            try {
                 // If service isn't active, no need to capture
                 if (!service.isActive) return;
 
-                const { captureScreen } = require('./services/ScreenObserver');
-                // [OPTIMIZATION] Reduce resolution for speed (1280x720 is plenty for AI)
-                const img = await captureScreen({ width: 1280, height: 720 });
+                const { captureScreen, fingerprintDiff } = require('./services/ScreenObserver');
+                // Ambient live vision uses compact 768x432 JPEG q65 for low latency and token cost
+                const frame = await captureScreen({
+                    width: 768,
+                    height: 432,
+                    format: 'jpeg',
+                    quality: 65,
+                    includeFingerprint: true
+                });
 
-                // Send to Gemini
-                service.sendImageChunk(img);
+                // Skip unchanged frames (threshold ~1.5% mean pixel diff)
+                if (lastVisionFingerprint && fingerprintDiff(frame.fingerprint, lastVisionFingerprint) < 0.015) {
+                    return;
+                }
+                lastVisionFingerprint = frame.fingerprint;
 
-                // Save to vision folder (User Legacy Request)
-                const visionDir = path.join(__dirname, '..', 'vision');
-                if (!fs.existsSync(visionDir)) fs.mkdirSync(visionDir, { recursive: true });
-                fs.writeFileSync(path.join(visionDir, 'latest_vision_capture.jpg'), Buffer.from(img, 'base64'));
+                // Send to Gemini Live
+                service.sendImageChunk(frame.data);
+
+                // Optional async debug snapshot (disabled by default to avoid disk churn)
+                if (process.env.DEBUG_VISION === 'true') {
+                    const visionDir = path.join(__dirname, '..', 'vision');
+                    if (!fs.existsSync(visionDir)) fs.mkdirSync(visionDir, { recursive: true });
+                    await fs.promises.writeFile(
+                        path.join(visionDir, 'latest_vision_capture.jpg'),
+                        Buffer.from(frame.data, 'base64')
+                    );
+                }
 
            } catch (e) {
                console.error("Vision Loop Error:", e);

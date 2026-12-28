@@ -41,6 +41,24 @@ class GeminiLiveService extends EventEmitter {
         }
     }
 
+    /**
+     * Speak a short status update using the active Gemini Live voice session.
+     * Returns true if forwarded to Live, false if Live is inactive.
+     */
+    speakText(text) {
+        if (!text || !this.isActive || !this.ws || this.ws.readyState !== 1) return false;
+        this.ws.send(JSON.stringify({
+            client_content: {
+                turns: [{
+                    role: "user",
+                    parts: [{ text: `SYSTEM_NARRATION: Briefly speak this update to the user in your normal Glitch voice: "${text}"` }]
+                }],
+                turn_complete: true
+            }
+        }));
+        return true;
+    }
+
     start() {
         if (this.isActive) return;
         
@@ -208,6 +226,44 @@ class GeminiLiveService extends EventEmitter {
                                 },
                                 required: ["text"]
                             }
+                        },
+                        {
+                            name: "create_project",
+                            description: "Developer Action: Scaffold a new coding project folder with README, open it in VS Code, and trigger the IDE AI assistant.",
+                            parameters: {
+                                type: "OBJECT",
+                                properties: {
+                                    name: { type: "STRING", description: "Project folder name" },
+                                    description: { type: "STRING", description: "Project requirements and features" },
+                                    projectType: { type: "STRING", description: "Optional type: website, nextjs, api, python, vue, electron, mobile, generic" }
+                                },
+                                required: ["name", "description"]
+                            }
+                        },
+                        {
+                            name: "file_action",
+                            description: "File Action: Read or write a file on disk.",
+                            parameters: {
+                                type: "OBJECT",
+                                properties: {
+                                    operation: { type: "STRING", description: "read or write" },
+                                    path: { type: "STRING", description: "Target file path" },
+                                    content: { type: "STRING", description: "File contents when operation is write" }
+                                },
+                                required: ["operation", "path"]
+                            }
+                        },
+                        {
+                            name: "run_shell",
+                            description: "Shell Action: Run a terminal command (e.g. npm, git, code).",
+                            parameters: {
+                                type: "OBJECT",
+                                properties: {
+                                    command: { type: "STRING", description: "Shell command to execute" },
+                                    cwd: { type: "STRING", description: "Optional working directory" }
+                                },
+                                required: ["command"]
+                            }
                         }
                     ]
                 }]
@@ -289,6 +345,38 @@ class GeminiLiveService extends EventEmitter {
                 try {
                     const output = await this.actionHandler({ type: 'type', text: text });
                     result = { output: output || `Typed text` };
+                } catch (e) { result = { error: e.message }; }
+            }
+            else if (call.name === "create_project") {
+                try {
+                    const output = await this.actionHandler({
+                        type: 'project',
+                        name: call.args.name,
+                        description: call.args.description || '',
+                        projectType: call.args.projectType || null
+                    });
+                    result = typeof output === 'object' ? output : { output: output || `Created project ${call.args.name}` };
+                } catch (e) { result = { error: e.message }; }
+            }
+            else if (call.name === "file_action") {
+                try {
+                    const output = await this.actionHandler({
+                        type: 'file',
+                        operation: call.args.operation,
+                        path: call.args.path,
+                        content: call.args.content
+                    });
+                    result = { output: output || `File action ${call.args.operation} completed` };
+                } catch (e) { result = { error: e.message }; }
+            }
+            else if (call.name === "run_shell") {
+                try {
+                    const output = await this.actionHandler({
+                        type: 'shell',
+                        command: call.args.command,
+                        cwd: call.args.cwd
+                    });
+                    result = { output: output || `Ran command: ${call.args.command}` };
                 } catch (e) { result = { error: e.message }; }
             }
             // --- SLOW ACTION (Visual Agent) ---

@@ -6,7 +6,6 @@ const { CHAT_MODEL, CHAT_MODEL_PRIORITIES } = require('../config/apiConfig');
 // --- Configuration ---
 // [DYNAMIC] Model will be selected based on API key permissions
 let GEMINI_MODEL = CHAT_MODEL;
-// REPLACED ElevenLabs with Gemini Live
 const MEOW_SOUNDS = ["meow1.mp3", "meow2.mp3", "meow3.mp3"];
 
 // --- State ---
@@ -39,31 +38,28 @@ async function selectBestGeminiModel(apiKey) {
         const available = data.models.map(m => m.name.replace('models/', ''));
 
         // Priority List from centralized config/apiConfig.js
+        // Respect explicit configured CHAT_MODEL first before preview discovery
         const priorities = [...CHAT_MODEL_PRIORITIES];
-
-        // Also check if user has access to cool preview models and prioritize them
-        const previews = available.filter(m => m.includes('gemini-3') || m.includes('gemini-2.5'));
-        if (previews.length > 0) {
-            // [FIX] Priority Sort: Prefer "Flash" over "Pro" to avoid 429 Quota limits
-            // Flash usually has free tier, Pro often has 0 limit for previews
-            previews.sort((a, b) => {
-                const aFlash = a.includes('flash');
-                const bFlash = b.includes('flash');
-                if (aFlash && !bFlash) return -1;
-                if (!aFlash && bFlash) return 1;
-                return b.localeCompare(a); // Default to newer version
-            });
-
-            const bestPreview = previews[0];
-            logToScreen(`✨ Wow! You have preview access: ${previews.join(', ')}`);
-            priorities.unshift(bestPreview);
-        }
 
         for (const preferred of priorities) {
             if (available.includes(preferred)) {
                 logToScreen(`✅ Selected Model: ${preferred}`);
                 return preferred;
             }
+        }
+
+        // Only if configured priorities are missing, prefer newer Flash models
+        const previews = available.filter(m => m.includes('gemini-3') || m.includes('gemini-2.5'));
+        if (previews.length > 0) {
+            previews.sort((a, b) => {
+                const aFlash = a.includes('flash');
+                const bFlash = b.includes('flash');
+                if (aFlash && !bFlash) return -1;
+                if (!aFlash && bFlash) return 1;
+                return b.localeCompare(a);
+            });
+            logToScreen(`✨ Using discovered preview model: ${previews[0]}`);
+            return previews[0];
         }
 
         // Fallback: Just pick the first 'generateContent' capable gemini model
@@ -255,9 +251,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 2. Load Keys
     try {
         geminiKey = await ipcRenderer.invoke('get-env', 'GEMINI_API_KEY');
-        // ElevenLabs Removed
-        // elevenKey = await ipcRenderer.invoke('get-env', 'ELEVENLABS_API_KEY');
-        // voiceId = await ipcRenderer.invoke('get-env', 'ELEVENLABS_VOICE_ID');
         logToScreen(`✅ Keys Loaded.`);
 
         // [NEW] Select Best Model Dynamically
@@ -1642,7 +1635,7 @@ async function processAudioMessage(base64Audio) {
 
             if (screenshot) {
                 userMsgParts.unshift({
-                    inlineData: { data: screenshot, mimeType: "image/png" }
+                    inlineData: { data: screenshot, mimeType: "image/jpeg" }
                 });
             }
         }
@@ -1741,7 +1734,7 @@ async function processAudioMessage(base64Audio) {
 async function speak(text) {
     try {
         logToScreen("🗣️ Processing Speech...");
-        // ElevenLabs Removed. Using fallback/local TTS for system messages.
+        // Use system TTS when Gemini Live voice session is not active.
         fallbackSpeak(text);
     } catch (e) {
         logToScreen("❌ TTS Error: " + e.message);

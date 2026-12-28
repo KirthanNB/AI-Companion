@@ -106,8 +106,6 @@ class CredentialService {
     clearCredentials() {
         this.store.delete('google_api_key');
         this.store.delete('gemini_voice_name');
-        this.store.delete('eleven_api_key');
-        this.store.delete('eleven_voice_id');
     }
 }
 

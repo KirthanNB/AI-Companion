@@ -1,5 +1,5 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
-const { captureScreen } = require('../services/ScreenObserver');
+const { captureScreen, fingerprintDiff } = require('../services/ScreenObserver');
 const InputController = require('../services/InputController');
 const EnhancedAutomationService = require('../services/EnhancedAutomationService');
 const { handleShellAction } = require('../tools/shell');
@@ -13,7 +13,7 @@ class GameAgent {
         // Centralized model fallback list from config/apiConfig.js
         this.models = [...AGENT_MODELS];
         this.currentModelIndex = 0;
-        this.model = this.genAI.getGenerativeModel({ model: this.models[0] });
+        this.model = this._createModel(this.models[0]);
 
         this.log = logger;
         this.speak = speaker || ((text) => logger(`[SPEAK]: ${text}`));
@@ -26,34 +26,44 @@ class GameAgent {
         // Rate Limiting & Optimization State
         this.baseDelay = 3000;      // Base delay between actions (3s - responsive)
         this.maxDelay = 10000;      // Max delay when idle (10s)
-        this.currentDelay = this.baseDelay;
+        this.adaptiveDelay = 0;     // [FIX] Initialize adaptiveDelay to avoid NaN
         this.staticCounter = 0;     // Count how many times screen was static
-        this.lastImage = null;      // For deduplication
+        this.lastFingerprint = null;// Pixel fingerprint for accurate deduplication
         this.isExecuting = false;   // Guard for long-running actions
         this.lastApiCallTime = 0;   // Track last API call for rate limiting
-        this.rateLimitBackoff = 15000; // [OPTIMIZED] Start with 15s backoff instead of 10s
+        this.rateLimitBackoff = 15000; // Start with 15s backoff
 
-        // [EMERGENCY] Daily request tracking to prevent hitting limit
+        // Window list cache (avoids spawning PowerShell on every analyze tick)
+        this._windowsCache = "";
+        this._windowsCacheAt = 0;
+
+        // Daily request tracking to prevent hitting free-tier quota
         this.dailyRequestCount = 0;
-        this.dailyRequestLimit = 15; // Safe limit (free tier is 20, keep buffer)
-        this.requestResetTime = Date.now() + (24 * 60 * 60 * 1000); // Reset in 24h
+        this.dailyRequestLimit = 15;
+        this.requestResetTime = Date.now() + (24 * 60 * 60 * 1000);
 
         // Intelligence State
         this.history = []; // Short-term memory (Last 5 actions)
         this.tools = {};   // Detected tools (vscode, python, etc.)
 
-        // [FIX] Coordinate Scaling (Full Screen Bounds, NOT WorkArea)
+        // Normalized 0-1000 coordinate scaling (matches prompt regardless of capture resolution)
         const { width, height } = require('electron').screen.getPrimaryDisplay().bounds;
         this.screenSize = { width, height };
-        this.scaleX = width / 1280;
-        this.scaleY = height / 720;
-        this.log(`📈 Resolution Scaling: ${width}x${height} (x${this.scaleX.toFixed(2)}, y${this.scaleY.toFixed(2)})`);
+        this.scaleX = width / 1000;
+        this.scaleY = height / 1000;
+        this.log(`📈 Resolution Scaling: ${width}x${height} (normalized 0-1000 grid)`);
 
-        // [NEW] Vision Logging Setup
+        // Vision logging directory (only written when DEBUG_VISION=true)
         this.visionDir = path.join(process.cwd(), 'vision');
-        if (!fs.existsSync(this.visionDir)) {
-            fs.mkdirSync(this.visionDir, { recursive: true });
-        }
+    }
+
+    _createModel(modelName) {
+        return this.genAI.getGenerativeModel({
+            model: modelName,
+            generationConfig: {
+                responseMimeType: "application/json"
+            }
+        });
     }
 
     async start(instruction = "Play the game on the screen. Focus on objective.") {
@@ -77,18 +87,19 @@ class GameAgent {
                 this.log("🧰 Scanning for tools...");
                 await this.discoverTools();
 
-                // Smart Selection: Prioritize newer Flash models (2.0/2.5) if available
-                const preferred = names.find(n => n.includes('2.5-flash')) ||
+                // Respect explicit config/apiConfig.js priority first before falling back
+                const configured = this.models.find(m => names.includes(m));
+                const preferred = configured ||
+                    names.find(n => n.includes('2.5-flash')) ||
                     names.find(n => n.includes('2.0-flash')) ||
-                    names.find(n => n.includes('1.5-flash')) ||
                     names.find(n => n.includes('flash')) ||
                     names.find(n => n.includes('pro'));
 
                 if (preferred) {
-                    this.log(`🎯 Switching to found model: ${preferred}`);
-                    this.model = this.genAI.getGenerativeModel({ model: preferred });
-                    // Update fallback list to trust this model first
-                    this.models = [preferred, ...this.models];
+                    this.log(`🎯 Using agent model: ${preferred}`);
+                    this.model = this._createModel(preferred);
+                    this.models = [preferred, ...this.models.filter(m => m !== preferred)];
+                    this.currentModelIndex = 0;
                 } else {
                     this.log("⚠️ No obvious vision model found in list. Trying default.");
                 }
@@ -137,21 +148,32 @@ class GameAgent {
             }
 
             try {
-                // 1. See (540p JPEG for Token/Bandwidth Optimization)
-                // Using passed-in captureFunction which handles overlay hiding in main.js
-                const base64Image = await this.captureFunction({ base64: true, width: 960, height: 540, format: 'jpeg' });
+                // 1. Capture screen as 960x540 JPEG with pixel fingerprint for accurate deduplication
+                const capture = await this.captureFunction({
+                    base64: true,
+                    width: 960,
+                    height: 540,
+                    format: 'jpeg',
+                    quality: 75,
+                    includeFingerprint: true
+                });
+                const base64Image = typeof capture === 'string' ? capture : capture?.data;
+                const fingerprint = typeof capture === 'object' ? capture?.fingerprint : null;
 
-                // [NEW] Vision Logging: Save every capture
-                if (base64Image) {
+                // Optional async debug logging (disabled by default to avoid unbounded disk writes)
+                if (base64Image && process.env.DEBUG_VISION === 'true') {
+                    if (!fs.existsSync(this.visionDir)) {
+                        fs.mkdirSync(this.visionDir, { recursive: true });
+                    }
                     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-                    const fileName = `vision-${timestamp}.png`;
-                    const filePath = path.join(this.visionDir, fileName);
-                    fs.writeFileSync(filePath, base64Image, 'base64');
-                    // this.log(`📸 Vision logged: ${fileName}`);
+                    const filePath = path.join(this.visionDir, `vision-${timestamp}.jpg`);
+                    fs.promises.writeFile(filePath, base64Image, 'base64').catch(() => {});
                 }
 
-                // Deduplication: Skip if screen hasn't changed
-                const imagesSimilar = this.lastImage && this.imagesAreSimilar(base64Image, this.lastImage);
+                // Pixel-based deduplication: skip if screen barely changed (< 1.5% mean pixel diff)
+                const imagesSimilar = fingerprint && this.lastFingerprint
+                    ? fingerprintDiff(fingerprint, this.lastFingerprint) < 0.015
+                    : false;
 
                 if (imagesSimilar && this.staticCounter < 10) {
                     this.staticCounter++;
@@ -167,14 +189,11 @@ class GameAgent {
                     continue;
                 }
 
-                // [EMERGENCY] If static >= 10 times, FORCE a re-think
                 if (imagesSimilar && this.staticCounter >= 10) {
                     this.log("🔄 Static threshold (10) reached. Forcing Re-Think...");
-                    // Reset counter and force analysis
                     this.staticCounter = 0;
                 }
-                this.lastImage = base64Image;
-                // this.staticCounter = 0; // Reset counter on change - REMOVED, now handled in the block above
+                this.lastFingerprint = fingerprint;
 
                 // [EMERGENCY] Check daily request quota BEFORE calling API
                 if (Date.now() > this.requestResetTime) {
@@ -266,13 +285,17 @@ class GameAgent {
         const historyStr = this.history.map(a => `- ${a.type}: ${a.summary || JSON.stringify(a)}`).join('\n');
         const toolsStr = Object.keys(this.tools).filter(k => this.tools[k]).join(', ');
 
-        // [NEW] Get active windows context
-        let windowsContext = "";
-        try {
-            const windows = await this.enhancedAuto.getWindows();
-            windowsContext = "\n      - Open Windows: " + windows.map(w => w.MainWindowTitle).join(', ');
-        } catch (e) {
-            // Silent fail if windows detection doesn't work
+        // Refresh open windows context at most once every 10 seconds
+        let windowsContext = this._windowsCache;
+        if (Date.now() - this._windowsCacheAt > 10000) {
+            try {
+                const windows = await this.enhancedAuto.getWindows();
+                this._windowsCache = "\n      - Open Windows: " + windows.map(w => w.MainWindowTitle).join(', ');
+                this._windowsCacheAt = Date.now();
+                windowsContext = this._windowsCache;
+            } catch (e) {
+                // Silent fail if windows detection doesn't work
+            }
         }
 
         const prompt = `
@@ -360,7 +383,7 @@ class GameAgent {
       - [{ "thought": "Done", "type": "stop", "reason": "completed" }]
       
       IMPORTANT:
-      - Coordinate x/y are based on the PROVIDED 1280x720 IMAGE.
+      - Coordinate x/y are NORMALIZED on a 0 to 1000 grid (0,0 = top-left, 1000,1000 = bottom-right).
       - [CRITICAL] ALWAYS include a "speak" action to narrate what you're doing.
       - For launching apps, use "launch_app" instead of clicking taskbar.
       - Every action MUST have a "thought" field.
@@ -407,7 +430,7 @@ class GameAgent {
                 this.currentModelIndex++;
                 if (this.currentModelIndex < this.models.length) {
                     const nextModelName = this.models[this.currentModelIndex];
-                    this.model = this.genAI.getGenerativeModel({ model: nextModelName });
+                    this.model = this._createModel(nextModelName);
                     this.log(`🔄 Retrying with ${nextModelName}...`);
                     return this.analyzeScreen(base64Image, instruction);
                 } else {

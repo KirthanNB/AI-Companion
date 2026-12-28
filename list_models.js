@@ -2,7 +2,11 @@ require('dotenv').config();
 const axios = require('axios');
 
 async function listModels() {
-    const key = process.env.GEMINI_API_KEY;
+    const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    if (!key) {
+        console.log("Error: Neither GEMINI_API_KEY nor GOOGLE_API_KEY is set in .env");
+        return;
+    }
     const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${key}`;
 
     console.log("Listing models...");
