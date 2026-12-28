@@ -1,5 +1,5 @@
 // src/main.js - Electron Main Process
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 // [FIX] Explicit path for production (.env is in app root, main.js is in src/)
@@ -50,8 +50,10 @@ function createSetupWindow() {
     backgroundColor: '#1a1a1a',
     title: "AI Companion Setup",
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false
+      preload: path.join(__dirname, 'preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
     },
     icon: APP_ICON_PATH,
     autoHideMenuBar: true
@@ -78,9 +80,10 @@ function createMainWindow() {
     hasShadow: false,
     resizable: false, // Fixed size for overlay
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false,
-      enableRemoteModule: true,
+      preload: path.join(__dirname, 'preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
       backgroundThrottling: false
     },
     icon: APP_ICON_PATH,
@@ -208,9 +211,18 @@ app.on('before-quit', () => {
   stopBackgroundServices();
 });
 
-// IPC handlers
-ipcMain.handle('get-env', (event, key) => {
-  return process.env[key];
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+});
+
+// Safe external URL opener for setup wizard
+ipcMain.handle('open-external-url', async (_event, rawUrl) => {
+  const url = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('Only http/https URLs are allowed');
+  }
+  await shell.openExternal(url);
+  return true;
 });
 
 // Screen Capture Handler
@@ -450,15 +462,40 @@ async function handlePerformAction(event, action) {
       return "Clicked mouse";
     }
 
-    // --- BEAST MODE: Files & Shell ---
+    // --- Files & Shell (sandboxed + user confirmation for risky actions) ---
     if (action.type === 'file') {
-      const { handleFileAction } = require('./tools/files');
+      const { handleFileAction, isAllowedPath } = require('./tools/files');
+      if (String(action.operation || '').toLowerCase() === 'write') {
+        const check = isAllowedPath(action.path);
+        if (!check.allowed) return `Blocked: ${check.reason}`;
+        if (fs.existsSync(check.resolved)) {
+          const confirm = await dialog.showMessageBox(mainWindow || undefined, {
+            type: 'warning',
+            buttons: ['Allow Overwrite', 'Cancel'],
+            defaultId: 1,
+            cancelId: 1,
+            title: 'AI Companion — Confirm File Write',
+            message: `Overwrite existing file?\n${check.resolved}`
+          });
+          if (confirm.response !== 0) return 'Cancelled by user.';
+        }
+      }
       return await handleFileAction(action);
     }
 
     if (action.type === 'shell') {
       const { handleShellAction } = require('./tools/shell');
-      return await handleShellAction(action);
+      const confirm = await dialog.showMessageBox(mainWindow || undefined, {
+        type: 'question',
+        buttons: ['Run Command', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        title: 'AI Companion — Confirm Shell Command',
+        message: 'Allow Glitch to run this command?',
+        detail: String(action.command || '')
+      });
+      if (confirm.response !== 0) return 'Cancelled by user.';
+      return await handleShellAction({ ...action, confirmed: true });
     }
 
     if (action.type === 'project') {
@@ -516,6 +553,12 @@ function getGeminiLiveService() {
       }
     });
 
+    geminiLiveInstance.on('status', (payload) => {
+      if (mainWindow) {
+        mainWindow.webContents.send('voice-status', payload);
+      }
+    });
+
     geminiLiveInstance.on('closed', ({ code, reason }) => {
       if (mainWindow) {
         mainWindow.webContents.send('voice-mode-changed', false);
@@ -570,6 +613,10 @@ function stopBackgroundServices() {
     }
     geminiLiveInstance = null;
   }
+  try {
+    const InputController = require('./services/InputController');
+    InputController.shutdown();
+  } catch {}
 }
 
 ipcMain.on('vision-mode-changed', (event, isActive) => {

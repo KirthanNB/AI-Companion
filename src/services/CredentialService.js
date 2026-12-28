@@ -9,19 +9,16 @@ const ENCRYPTED_PREFIX = 'enc:v1:';
 
 function encryptSecret(value) {
     if (!value) return value;
-    try {
-        if (safeStorage && safeStorage.isEncryptionAvailable()) {
-            return ENCRYPTED_PREFIX + safeStorage.encryptString(value).toString('base64');
-        }
-    } catch (err) {
-        console.warn('safeStorage encryption unavailable, falling back to store:', err.message);
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+        return ENCRYPTED_PREFIX + safeStorage.encryptString(value).toString('base64');
     }
-    return value;
+    console.warn('safeStorage unavailable; refusing to persist unencrypted API key.');
+    return null;
 }
 
 function decryptSecret(value) {
-    if (!value || typeof value !== 'string') return value;
-    if (!value.startsWith(ENCRYPTED_PREFIX)) return value;
+    if (!value || typeof value !== 'string') return null;
+    if (!value.startsWith(ENCRYPTED_PREFIX)) return null;
     try {
         if (safeStorage && safeStorage.isEncryptionAvailable()) {
             const buf = Buffer.from(value.slice(ENCRYPTED_PREFIX.length), 'base64');
@@ -29,53 +26,49 @@ function decryptSecret(value) {
         }
     } catch (err) {
         console.warn('safeStorage decryption failed:', err.message);
-        return null;
     }
     return null;
 }
 
 class CredentialService {
     constructor() {
+        // No hardcoded encryption key — rely strictly on OS-backed Electron safeStorage
         this.store = new Store({
-            encryptionKey: 'ai-companion-secure-storage', // Legacy fallback obfuscation
             name: 'user-credentials'
         });
     }
 
     /**
-     * Initialize credentials from store (preferred) or .env fallback
+     * Initialize credentials.
+     * Precedence: .env key takes priority unless the user explicitly saved a custom override in Settings.
      */
     async loadCredentials() {
-        // 1. Try to load from Store first (supports safeStorage + legacy plaintext)
         const storedRaw = this.store.get('google_api_key');
-        let geminiKey = decryptSecret(storedRaw);
-
-        // Migrate legacy plaintext/obfuscated stored key to safeStorage when available
-        if (storedRaw && !String(storedRaw).startsWith(ENCRYPTED_PREFIX) && geminiKey) {
-            this.store.set('google_api_key', encryptSecret(geminiKey));
-        }
-
-        // 2. Fallback to process.env
+        const userOverride = !!this.store.get('user_key_override');
+        const storedKey = decryptSecret(storedRaw);
         const envGemini = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
 
-        // --- GEMINI LOGIC ---
+        let geminiKey = null;
         let usingDefaultGemini = false;
-        if (geminiKey && geminiKey === envGemini) {
-            usingDefaultGemini = true;
-            this.store.delete('google_api_key');
+
+        if (userOverride && storedKey) {
+            geminiKey = storedKey;
+        } else if (envGemini) {
             geminiKey = envGemini;
-        } else if (!geminiKey && envGemini) {
-            geminiKey = envGemini;
             usingDefaultGemini = true;
+            // Clear stale stored override if .env is active
+            if (storedRaw && !userOverride) {
+                this.store.delete('google_api_key');
+            }
+        } else if (storedKey) {
+            geminiKey = storedKey;
         }
 
-        // 3. Inject back into process.env so the rest of the app works seamlessly
         if (geminiKey) {
             process.env.GOOGLE_API_KEY = geminiKey;
             process.env.GEMINI_API_KEY = geminiKey;
         }
 
-        // --- VOICE LOGIC ---
         const geminiVoice = this.store.get('gemini_voice_name') || DEFAULT_VOICE;
         process.env.GEMINI_VOICE_NAME = geminiVoice;
 
@@ -88,23 +81,28 @@ class CredentialService {
     }
 
     saveCredentials({ geminiKey, geminiVoice }) {
-        if (geminiKey) this.store.set('google_api_key', encryptSecret(geminiKey));
-        else if (geminiKey === '') this.store.delete('google_api_key');
-
-        if (geminiVoice) this.store.set('gemini_voice_name', geminiVoice);
-
-        // Update current session
         if (geminiKey) {
-            process.env.GOOGLE_API_KEY = geminiKey;
-            process.env.GEMINI_API_KEY = geminiKey;
+            const encrypted = encryptSecret(geminiKey);
+            if (encrypted) {
+                this.store.set('google_api_key', encrypted);
+                this.store.set('user_key_override', true);
+                process.env.GOOGLE_API_KEY = geminiKey;
+                process.env.GEMINI_API_KEY = geminiKey;
+            }
+        } else if (geminiKey === '') {
+            this.store.delete('google_api_key');
+            this.store.set('user_key_override', false);
         }
+
         if (geminiVoice) {
+            this.store.set('gemini_voice_name', geminiVoice);
             process.env.GEMINI_VOICE_NAME = geminiVoice;
         }
     }
 
     clearCredentials() {
         this.store.delete('google_api_key');
+        this.store.delete('user_key_override');
         this.store.delete('gemini_voice_name');
     }
 }

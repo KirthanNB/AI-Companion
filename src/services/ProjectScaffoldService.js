@@ -1,13 +1,14 @@
 // src/services/ProjectScaffoldService.js
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 
 /**
  * Project Scaffolding Service
  * Detects developer project requests, creates project structure, and generates README
  */
 class ProjectScaffoldService {
-    constructor(defaultProjectsDir = 'd:\\Projects') {
+    constructor(defaultProjectsDir = process.env.PROJECTS_DIR || path.join(os.homedir(), 'AI-Companion-Projects')) {
         this.defaultProjectsDir = defaultProjectsDir;
         this.templates = this.initializeTemplates();
     }

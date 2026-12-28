@@ -1,40 +1,24 @@
 // config/apiConfig.js
-// Centralized Gemini model configuration (single source of truth).
-// Override any of these via environment variables in .env if needed.
-
-const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-helium';
+// Single source of truth for AI Companion's Gemini Live brain.
+// Override any setting via environment variables in .env.
 
 module.exports = {
-    // Single default brain used across chat, vision, and desktop automation
-    DEFAULT_MODEL,
-
-    // Primary chat / text model used by renderer.js
-    CHAT_MODEL: process.env.GEMINI_CHAT_MODEL || DEFAULT_MODEL,
-
-    // Ordered fallback list for model discovery in renderer.js
-    CHAT_MODEL_PRIORITIES: [
-        process.env.GEMINI_CHAT_MODEL || DEFAULT_MODEL,
-        'gemini-4-helium',
-        'gemini-3.8-flash',
-        'gemini-2.5-flash',
-    ],
-
-    // Ordered fallback list used by AutomationAgent.js
-    AGENT_MODELS: [
-        process.env.GEMINI_AGENT_MODEL || DEFAULT_MODEL,
-        'gemini-4-helium',
-        'gemini-3.8-flash',
-        'gemini-2.5-flash',
-    ],
-
-    // Realtime audio model used by GeminiLiveService.js (WebSocket BidiGenerateContent)
+    // Primary realtime audio + vision + tool-calling brain (WebSocket BidiGenerateContent)
     LIVE_MODEL:
         process.env.GEMINI_LIVE_MODEL ||
         'gemini-2.5-flash-native-audio-preview-12-2025',
 
-    // Default voice name for Gemini Live
+    // Default voice persona for Gemini Live
     DEFAULT_VOICE: process.env.GEMINI_VOICE_NAME || 'Puck',
 
-    // Max timestamped vision snapshots retained on disk
+    // Max timestamped vision snapshots retained on disk when DEBUG_VISION=true
     MAX_VISION_FILES: 20,
+
+    // Voice Activity Detection tuning (override via .env if you want faster/slower turns)
+    VAD_CONFIG: {
+        startSensitivity: process.env.GEMINI_VAD_START || 'START_SENSITIVITY_MEDIUM',
+        endSensitivity: process.env.GEMINI_VAD_END || 'END_SENSITIVITY_HIGH',
+        prefixPaddingMs: Number(process.env.GEMINI_VAD_PREFIX_MS) || 80,
+        silenceDurationMs: Number(process.env.GEMINI_VAD_SILENCE_MS) || 350,
+    },
 };

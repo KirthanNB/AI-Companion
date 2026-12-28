@@ -22,10 +22,10 @@ class EnhancedAutomationService {
      * Get list of all open windows
      */
     async getWindows() {
+        if (process.platform !== 'win32') return [];
         try {
-            // Use PowerShell to get window titles
             const { stdout } = await execPromise(
-                `powershell "Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object MainWindowTitle, Id | ConvertTo-Json"`
+                `powershell -NoProfile -Command "Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object MainWindowTitle, Id | ConvertTo-Json"`
             );
             const windows = JSON.parse(stdout);
             return Array.isArray(windows) ? windows : [windows];
@@ -204,20 +204,37 @@ class EnhancedAutomationService {
      * Paste text using Clipboard and Ctrl+V (Best for long text/URLs)
      */
     async paste(text) {
-        // Use PowerShell to set clipboard (reliable on Windows)
-        // Check for special characters that might break PowerShell arguments
-        const safeText = text.replace(/"/g, '\\"');
-        const setClipCmd = `powershell -command "Set-Clipboard -Value \\"${safeText}\\""`;
+        const value = String(text ?? '');
+        try {
+            // Safe clipboard write without shell/PowerShell string interpolation
+            const { clipboard } = require('electron');
+            if (clipboard && typeof clipboard.writeText === 'function') {
+                clipboard.writeText(value);
+                await new Promise(r => setTimeout(r, 100));
+                await this.pressKey('ctrl+v');
+                return;
+            }
+        } catch {}
 
         try {
-            await execPromise(setClipCmd);
-            await new Promise(r => setTimeout(r, 200)); // Wait for clipboard update
-            await this.pressKey('ctrl+v');
+            if (process.platform === 'win32') {
+                const { spawn } = require('child_process');
+                await new Promise((resolve, reject) => {
+                    const proc = spawn('powershell', ['-NoProfile', '-Command', 'Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
+                        windowsHide: true
+                    });
+                    proc.on('error', reject);
+                    proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Clipboard exit ${code}`)));
+                    proc.stdin.end(value, 'utf8');
+                });
+                await new Promise(r => setTimeout(r, 150));
+                await this.pressKey('ctrl+v');
+                return;
+            }
         } catch (e) {
             console.error("Clipboard Error:", e);
-            // Fallback to typing
-            await this.type(text);
         }
+        await this.type(value);
     }
 
     /**

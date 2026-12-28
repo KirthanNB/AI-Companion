@@ -1,90 +1,39 @@
-const { ipcRenderer } = require('electron');
-// [REMOVED] Duplicate start logic. Combined into DOMContentLoaded below.
-const { GoogleGenerativeAI } = require('@google/generative-ai');
-const { CHAT_MODEL, CHAT_MODEL_PRIORITIES } = require('../config/apiConfig');
+const api = window.companionAPI;
 
 // --- Configuration ---
-// [DYNAMIC] Model will be selected based on API key permissions
-let GEMINI_MODEL = CHAT_MODEL;
 const MEOW_SOUNDS = ["meow1.mp3", "meow2.mp3", "meow3.mp3"];
 
 // --- State ---
 let isListening = false;
-let mediaRecorder = null;
-let audioChunks = [];
-let geminiKey = null;
 let roamMode = 'FULL'; // FULL, BOTTOM, NONE
-let currentRequestId = 0; // [NEW] Track requests for interruption
-let isVisionActive = false; // [NEW] Manual vision toggle
-let isDebugActive = true; // [NEW] Manual debug toggle (default ON)
-// [NEW] Character State
+let currentRequestId = 0; // Track requests for interruption
+let isVisionActive = false; // Manual vision toggle
+let isDebugActive = true; // Manual debug toggle (default ON)
+// Character State
 let companionType = 'CAT'; // CAT, DOG, UFO
 let avatarType = 'MALE'; // MALE, FEMALE, ALIEN
-let isModalOpen = false; // [FIX] Track settings modal state explicitly
+let isModalOpen = false; // Track settings modal state explicitly
 
-
-// Helper to log to screen
-// --- Dynamic Model Selection ---
-async function selectBestGeminiModel(apiKey) {
-    try {
-        logToScreen("🔍 Checking available models for this key...");
-        // Fetch models using REST because the SDK doesn't always expose listModels easily in browser env
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-        const data = await response.json();
-
-        if (!response.ok || !data.models) {
-            const apiMsg = data?.error?.message || `HTTP ${response.status}`;
-            throw new Error(apiMsg);
-        }
-
-        const available = data.models.map(m => m.name.replace('models/', ''));
-
-        // Priority List from centralized config/apiConfig.js
-        // Respect explicit configured CHAT_MODEL first before preview discovery
-        const priorities = [...CHAT_MODEL_PRIORITIES];
-
-        for (const preferred of priorities) {
-            if (available.includes(preferred)) {
-                logToScreen(`✅ Selected Model: ${preferred}`);
-                return preferred;
-            }
-        }
-
-        // Only if configured priorities are missing, prefer newer Flash models
-        const previews = available.filter(m => m.includes('gemini-3') || m.includes('gemini-2.5'));
-        if (previews.length > 0) {
-            previews.sort((a, b) => {
-                const aFlash = a.includes('flash');
-                const bFlash = b.includes('flash');
-                if (aFlash && !bFlash) return -1;
-                if (!aFlash && bFlash) return 1;
-                return b.localeCompare(a);
-            });
-            logToScreen(`✨ Using discovered preview model: ${previews[0]}`);
-            return previews[0];
-        }
-
-        // Fallback: Just pick the first 'generateContent' capable gemini model
-        const fallback = available.find(m => m.includes('gemini') && !m.includes('vision'));
-        if (fallback) {
-            logToScreen(`⚠️ Priority models missing. Using fallback: ${fallback}`);
-            return fallback;
-        }
-
-        throw new Error("No compatible Gemini model found.");
-
-    } catch (e) {
-        logToScreen(`❌ Model Discovery Failed: ${e.message}. Defaulting to ${CHAT_MODEL}`);
-        return CHAT_MODEL;
-    }
+function updateVoiceBadge(state, detail = '') {
+    const badge = document.getElementById('voice-status-badge');
+    if (!badge) return;
+    const palette = {
+        idle: { text: 'Idle', color: '#94a3b8', border: 'rgba(148,163,184,0.3)' },
+        connecting: { text: 'Connecting...', color: '#facc15', border: 'rgba(250,204,21,0.45)' },
+        listening: { text: 'Listening', color: '#4ade80', border: 'rgba(74,222,128,0.5)' },
+        executing: { text: detail ? `Running: ${detail}` : 'Running...', color: '#38bdf8', border: 'rgba(56,189,248,0.5)' },
+        speaking: { text: 'Speaking', color: '#c084fc', border: 'rgba(192,132,252,0.5)' },
+        error: { text: detail ? `Error: ${detail.slice(0, 32)}` : 'Error', color: '#f87171', border: 'rgba(248,113,113,0.5)' }
+    };
+    const style = palette[state] || palette.idle;
+    badge.textContent = style.text;
+    badge.style.color = style.color;
+    badge.style.borderColor = style.border;
 }
 
 // Helper to log to screen
 function logToScreen(msg) {
-    // [FIX] Forward logs to Main Process so they appear in VS Code Terminal
-    ipcRenderer.send('log-to-console', msg);
-
-    // Also try to show critical errors in the speech bubble if possible
+    api.send('log-to-console', msg);
     if (msg && (msg.toLowerCase().includes('error') || msg.toLowerCase().includes('failed'))) {
         showBubble(`⚠️ ${msg}`);
     }
@@ -92,50 +41,72 @@ function logToScreen(msg) {
 
 // --- Realtime Voice Logic ---
 let pcmContext = null;
-let pcmProcessor = null;
+let pcmWorkletNode = null;
 let micSource = null;
+let micStream = null;
 let isVoiceMode = false;
 let nextPlayTime = 0;
 let activePlaybackSources = [];
 
-ipcRenderer.on('voice-mode-changed', async (event, isActive) => {
+api.on('voice-mode-changed', async (isActive) => {
     isVoiceMode = isActive;
     const micBtn = document.getElementById('btn-mic');
     if (isActive) {
         logToScreen("🎙️ Voice Mode Active (Gemini Live)");
         showBubble("Listening...");
         if (micBtn) micBtn.classList.add('listening');
+        updateVoiceBadge('connecting');
         startRealtimeAudio();
     } else {
         logToScreen("mic off");
         showBubble("Voice Mode Off");
         if (micBtn) micBtn.classList.remove('listening');
+        updateVoiceBadge('idle');
         stopRealtimeAudio();
     }
 });
 
-ipcRenderer.on('voice-error', (_event, msg) => {
+api.on('voice-status', (payload) => {
+    if (payload && payload.state) {
+        updateVoiceBadge(payload.state, payload.detail || '');
+    }
+});
+
+api.on('voice-error', (msg) => {
     logToScreen(`❌ Live Voice Error: ${msg}`);
+    updateVoiceBadge('error', msg);
     showBubble(`⚠️ ${msg}`);
 });
 
-ipcRenderer.on('voice-interrupted', () => {
+api.on('voice-interrupted', () => {
     for (const src of activePlaybackSources) {
         try { src.stop(); } catch {}
     }
     activePlaybackSources = [];
     nextPlayTime = playbackContext ? playbackContext.currentTime : 0;
+    updateVoiceBadge('listening');
 });
+
+function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    const chunks = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+    }
+    return btoa(chunks.join(''));
+}
 
 async function startRealtimeAudio() {
     try {
         if (!pcmContext) {
             pcmContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            await pcmContext.audioWorklet.addModule('audio-worklet.js');
         } else if (pcmContext.state === 'suspended') {
             await pcmContext.resume();
         }
 
-        const stream = await navigator.mediaDevices.getUserMedia({ 
+        micStream = await navigator.mediaDevices.getUserMedia({
             audio: {
                 echoCancellation: true,
                 noiseSuppression: true,
@@ -143,65 +114,46 @@ async function startRealtimeAudio() {
                 sampleRate: 16000
             }
         });
-        
-        micSource = pcmContext.createMediaStreamSource(stream);
-        // 1024-sample buffer @ 16kHz (~64ms) for snappy spontaneous replies
-        pcmProcessor = pcmContext.createScriptProcessor(1024, 1, 1);
-        
-        pcmProcessor.onaudioprocess = (e) => {
+
+        micSource = pcmContext.createMediaStreamSource(micStream);
+        pcmWorkletNode = new AudioWorkletNode(pcmContext, 'pcm-capture-processor');
+
+        pcmWorkletNode.port.onmessage = (event) => {
             if (!isVoiceMode) return;
-            const inputData = e.inputBuffer.getChannelData(0);
-            
-            // Convert Float32 to Int16 PCM
-            const pcmBuffer = new Int16Array(inputData.length);
-            for (let i = 0; i < inputData.length; i++) {
-                let s = Math.max(-1, Math.min(1, inputData[i]));
-                // PCM 16-bit
-                pcmBuffer[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-            }
-            
-            // Convert to Base64
-            // Using a more efficient approach than spread if possible, but spread is ok for 4096 items
-            let binary = '';
-            const bytes = new Uint8Array(pcmBuffer.buffer);
-            const len = bytes.byteLength;
-            for (let i = 0; i < len; i++) {
-                binary += String.fromCharCode(bytes[i]);
-            }
-            const base64 = btoa(binary);
-            ipcRenderer.send('audio-input-chunk', base64);
+            const base64 = arrayBufferToBase64(event.data);
+            api.send('audio-input-chunk', base64);
         };
-        
-        // Mute output to avoid feedback loop
-        const gainNode = pcmContext.createGain();
-        gainNode.gain.value = 0;
-        
-        micSource.connect(pcmProcessor);
-        pcmProcessor.connect(gainNode);
-        gainNode.connect(pcmContext.destination);
-        
+
+        const silentGain = pcmContext.createGain();
+        silentGain.gain.value = 0;
+        micSource.connect(pcmWorkletNode);
+        pcmWorkletNode.connect(silentGain);
+        silentGain.connect(pcmContext.destination);
     } catch (e) {
         logToScreen("Error starting mic: " + e.message);
+        updateVoiceBadge('error', e.message);
     }
 }
 
 function stopRealtimeAudio() {
-    if (pcmProcessor) {
-        pcmProcessor.disconnect();
-        pcmProcessor = null;
+    if (pcmWorkletNode) {
+        try { pcmWorkletNode.port.onmessage = null; pcmWorkletNode.disconnect(); } catch {}
+        pcmWorkletNode = null;
     }
     if (micSource) {
-        micSource.disconnect();
+        try { micSource.disconnect(); } catch {}
         micSource = null;
     }
-    // We don't close context to reuse it for playback which might be on different sample rate? 
-    // Actually, playback usually requires its own context if sample rates differ.
+    if (micStream) {
+        try { micStream.getTracks().forEach(t => t.stop()); } catch {}
+        micStream = null;
+    }
 }
 
-// PCM Player (from Gemini)
+// PCM Player (from Gemini Live)
 let playbackContext = null;
 
-ipcRenderer.on('play-audio-chunk', async (event, base64) => {
+api.on('play-audio-chunk', async (base64) => {
     // Gemini Output is 24000Hz usually
     if (!playbackContext) playbackContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
     if (playbackContext.state === 'suspended') await playbackContext.resume();
@@ -268,23 +220,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 1. Initialize Pixi Application
     try { initPixi(); } catch (e) { logToScreen("❌ Pixi Failed: " + e.message); }
 
-    // 2. Load Keys
-    try {
-        geminiKey = await ipcRenderer.invoke('get-env', 'GEMINI_API_KEY');
-        logToScreen(`✅ Keys Loaded.`);
-
-        // Single brain: Gemini Live handles voice, decisions, vision, and tool calls directly.
-        if (geminiKey) {
-            logToScreen(`🔑 Using Key (ends in ...${geminiKey.slice(-4)})`);
-            logToScreen(`🤖 Single Brain: Gemini Live`);
-        }
-
-    } catch (e) {
-        logToScreen("❌ Key Load Failed: " + e.message);
-    }
-
-    // 3. Setup Voice
-    await setupAudioRecording();
+    // 2. Single Brain Mode (API key stays safely in Main process — never exposed to renderer)
+    logToScreen(`🤖 Single Brain: Gemini Live`);
 
     // 4. Setup Controls & Interactivity
     if (micBtn) {
@@ -351,7 +288,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (quitBtn) {
         quitBtn.addEventListener('click', async () => {
             showBubble("Goodbye! 👋");
-            setTimeout(() => ipcRenderer.invoke('quit-app'), 1000);
+            setTimeout(() => api.invoke('quit-app'), 1000);
         });
         quitBtn.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
         quitBtn.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
@@ -437,7 +374,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const btnConfigApi = document.getElementById('btn-config-api');
     if (btnConfigApi) {
         btnConfigApi.addEventListener('click', async () => {
-            await ipcRenderer.invoke('open-settings');
+            await api.invoke('open-settings');
         });
     }
 
@@ -478,7 +415,7 @@ function toggleVision(btn) {
     isVisionActive = !isVisionActive;
     
     // Notify Main Process to start/stop sending screens to Gemini
-    ipcRenderer.send('vision-mode-changed', isVisionActive);
+    api.send('vision-mode-changed', isVisionActive);
 
     if (isVisionActive) {
         btn.style.background = "#4ade80";
@@ -585,9 +522,9 @@ function setIgnoreMouseEvents(ignore) {
 
     if (ignore) {
         // [CRITICAL] forward: true allows mousemove events to still fire so we can detect hovers!
-        ipcRenderer.send('set-ignore-mouse-events', true, { forward: true });
+        api.send('set-ignore-mouse-events', true, { forward: true });
     } else {
-        ipcRenderer.send('set-ignore-mouse-events', false);
+        api.send('set-ignore-mouse-events', false);
     }
 }
 
@@ -1479,225 +1416,24 @@ function playSynthMeow(duration = 0.3) {
     os.start(); os.stop(audioCtx.currentTime + duration);
 }
 
-async function setupAudioRecording() {
-    try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaRecorder = new MediaRecorder(stream);
-        mediaRecorder.ondataavailable = (event) => { if (event.data.size > 0) audioChunks.push(event.data); };
-        mediaRecorder.onstop = async () => {
-            logToScreen("🎤 Sending...");
-            document.getElementById('btn-mic').classList.remove('listening');
-            showBubble("Thinking... 🧠");
-            setIgnoreMouseEvents(true);
-            const audioBlob = new Blob(audioChunks, { type: 'audio/mp3' });
-            audioChunks = [];
-            const base64Audio = await blobToBase64(audioBlob);
-            processAudioMessage(base64Audio);
-        };
-        logToScreen("✅ Mic Ready");
-    } catch (err) { logToScreen("❌ Mic Failure: " + err.message); }
-}
-
 function toggleListening() {
-    // [INTERRUPT] Stop speaking immediately when button is clicked
+    // Stop speaking immediately when button is clicked
     stopSpeaking();
-    currentRequestId++; // Increment ID to ignore previous in-flight requests
+    currentRequestId++;
 
     if (actors.human) {
         actors.human.isTalking = false;
         actors.human.state = 'IDLE';
     }
 
-    // [NEW] Use Realtime Voice Mode
-    ipcRenderer.invoke('toggle-voice-mode');
-}
-
-function blobToBase64(blob) {
-    return new Promise((resolve, _) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result.split(',')[1]);
-        reader.readAsDataURL(blob);
-    });
+    // Toggle single Gemini Live voice session
+    api.invoke('toggle-voice-mode');
 }
 
 function stopSpeaking() {
     const audio = document.getElementById('audio-player');
     if (audio) { audio.pause(); audio.currentTime = 0; }
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel(); // Also stop system voice
-}
-
-async function processAudioMessage(base64Audio) {
-    const requestId = ++currentRequestId; // Store local copy of current ID
-    try {
-        const genAI = new GoogleGenerativeAI(geminiKey);
-
-        // --- REFINED SYSTEM PROMPT ---
-        const systemPrompt = `You are "Glitch", a helpful, professional, and slightly sarcastic Desktop AI Companion.
-        
-        IDENTITY:
-        - You are supportive and efficient.
-        - You NEVER use inappropriate, sexual, or offensive language.
-        - You are a companion, not a distractor. Use humor tastefully.
-        
-        CAPABILITIES:
-        1. [FILE SYSTEM] Write/Read code, create projects.
-        2. [SHELL] Run terminal commands (npm, git, code).
-        3. [BROWSER] Navigate & Search.
-        4. [VISION] See screen (ONLY if an image is provided in the message).
-        5. [PROJECT CREATION] Create developer projects with scaffolding, README, and auto-open in VS Code with AI assistant.
-
-        VISION RULES:
-        - If an image IS provided, you can describe the screen or apps.
-        - If NO image is provided, do NOT hallucinate what you see. Inform the user you need to see the screen first if they ask.
-        
-        PROJECT CREATION RULES:
-        - When user asks to build/create websites, apps, APIs, or any developer project, use the "project" action.
-        - This will: 1) Create project folder with structure, 2) Generate comprehensive README.md, 3) Open in VS Code, 4) Trigger Ctrl+I for AI assistance.
-        - Supported project types: website, nextjs, api, python, vue, electron, mobile, generic.
-        - Examples of project requests: "build a portfolio website", "create a React app", "make an API for users", "python web scraper"
-        
-        BEHAVIOR:
-        - If the user asks for a complex task (e.g., "Build a website"), start an AGENT LOOP.
-        - You can Execute MULTIPLE steps by returning a JSON ARRAY of objects.
-        - [CRITICAL] ALWAYS include a "speak" action in your array so the user hears what you are doing.
-        - Output valid JSON only for actions.
-        
-        TOOLS (JSON FORMAT):
-        - { "type": "open", "url": "..." }
-        - { "type": "file", "operation": "write", "path": "...", "content": "..." }
-        - { "type": "shell", "command": "...", "cwd": "..." }
-        - { "type": "speak", "text": "..." }
-        - { "type": "project", "name": "...", "description": "...", "projectType": "website|nextjs|api|python|..." }
-        `;
-
-        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction: systemPrompt });
-
-        if (!window.chatSession) {
-            window.chatSession = model.startChat({
-                history: [
-                    { role: "user", parts: [{ text: "System Boot." }] },
-                    { role: "model", parts: [{ text: "Glitch OS Online. Awaiting complex directives." }] },
-                ],
-            });
-        }
-
-        // [OPTIMIZATION] History Pruning
-        // Keep only last 10 messages (5 user-model turns) to save tokens and reduce request size
-        if (window.chatSession.history && window.chatSession.history.length > 10) {
-            // Remove oldest, keep first 2 (Context) + last 8
-            const keep = window.chatSession.history.slice(window.chatSession.history.length - 8);
-            const context = window.chatSession.history.slice(0, 2);
-            window.chatSession.history = [...context, ...keep];
-            logToScreen("🧹 History Pruned (max 10 msgs).");
-        }
-
-        // [VISION] Capture screen ONLY if vision is active toggle is on
-        const userMsgParts = [{ inlineData: { data: base64Audio, mimeType: "audio/mp3" } }];
-
-        if (isVisionActive) {
-            logToScreen("📸 Vision Active: Capturing Clean Screen...");
-            const screenshot = await ipcRenderer.invoke('capture-clean', {
-                width: 1024,
-                height: 576,
-                saveToVision: true
-            });
-
-            if (screenshot) {
-                userMsgParts.unshift({
-                    inlineData: { data: screenshot, mimeType: "image/jpeg" }
-                });
-            }
-        }
-
-        const result = await window.chatSession.sendMessage(userMsgParts);
-
-        // CHECK: If request was interrupted during API call, STOP HERE
-        if (requestId !== currentRequestId) {
-            logToScreen("⏹️ Request Interrupted. Silent.");
-            return;
-        }
-
-        const responseText = result.response.text();
-        logToScreen("🤖 " + responseText);
-
-        // --- AGENT LOOP HANDLING ---
-        // Enhanced parser for Arrays or Single JSON
-        // Regex to find either [...] or {...}
-        if (responseText.trim().includes('{') || responseText.trim().includes('[')) {
-            try {
-                let actions = [];
-                // 1. Try to find Array First
-                const arrayMatch = responseText.match(/\[([\s\S]*)\]/);
-                if (arrayMatch) {
-                    actions = JSON.parse(arrayMatch[0]);
-                } else {
-                    // 2. Try Single Object
-                    const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-                    if (jsonMatch) actions = [JSON.parse(jsonMatch[0])];
-                }
-
-                if (actions.length > 0) {
-                    for (const action of actions) {
-                        if (action.type === 'speak') {
-                            showBubble(action.text);
-                            speak(action.text);
-                            // Do not return, continue to next action (e.g., Speak then Do)
-                            continue;
-                        }
-
-                        // [PROJECT CREATION] Handle project creation
-                        if (action.type === 'project') {
-                            logToScreen(`🚀 Creating project: ${action.name}`);
-                            showBubble(`Creating ${action.name}...`);
-
-                            const projectResult = await ipcRenderer.invoke('create-project', {
-                                name: action.name,
-                                description: action.description || '',
-                                projectType: action.projectType || null
-                            });
-
-                            if (projectResult.success) {
-                                logToScreen(`✅ ${projectResult.message}`);
-                                showBubble(`Project ready! Opening in VS Code...`);
-                            } else {
-                                logToScreen(`❌ Project creation failed: ${projectResult.error}`);
-                                showBubble(`Failed to create project: ${projectResult.error}`);
-                            }
-
-                            // Wait a bit before continuing
-                            await new Promise(r => setTimeout(r, 2000));
-                            continue;
-                        }
-
-                        logToScreen(`⚡ EXECUTING: ${action.type}`);
-                        showBubble("Running: " + action.type);
-
-                        // Execute Action
-                        let output = "";
-                        if (['open', 'search', 'app', 'type', 'file', 'shell'].includes(action.type)) {
-                            output = await ipcRenderer.invoke('perform-action', action);
-                        }
-
-                        // [Beast Mode] Log output
-                        if (output) logToScreen(`✅ Result: ${output.substring(0, 30)}...`);
-
-                        // Optional: Small delay between steps
-                        await new Promise(r => setTimeout(r, 1000));
-                    }
-                    return;
-                }
-            } catch (e) {
-                console.error("JSON Parse Error", e);
-            }
-        }
-
-        // Fallback: Just talk
-        showBubble(responseText);
-        speak(responseText);
-    } catch (e) {
-        logToScreen("❌ Error: " + e.message);
-        showBubble(e.message);
-    }
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
 }
 
 async function speak(text) {
@@ -1887,7 +1623,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // [NEW] Listener for Global Shortcut from Main Process
-    ipcRenderer.on('reset-ui-controls', () => {
+    api.on('reset-ui-controls', () => {
         if (!actionsStack || !toggleBtn) return;
         
         // Force Expand

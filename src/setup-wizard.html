@@ -155,7 +155,7 @@
     </div>
 
     <script>
-        const { ipcRenderer, shell } = require('electron');
+        const api = window.companionAPI;
 
         function toggleVisibility(inputId, btn) {
             const input = document.getElementById(inputId);
@@ -177,7 +177,7 @@
 
         window.addEventListener('DOMContentLoaded', async () => {
             try {
-                const creds = await ipcRenderer.invoke('get-saved-credentials');
+                const creds = await api.invoke('get-saved-credentials');
                 if (creds) {
                     // Populate fields ONLY if NOT using default keys
                     if (creds.geminiKey && !creds.usingDefaultGemini) {
@@ -199,7 +199,7 @@
         });
 
         function openHelp() {
-            shell.openExternal('https://github.com/KirthanNB/AI-Companion#prerequisites');
+            api.invoke('open-external-url', 'https://github.com/KirthanNB/AI-Companion#prerequisites');
         }
 
         async function saveAndStart() {
@@ -216,14 +216,14 @@
                 if (!confirmAction) return;
             }
 
-            const success = await ipcRenderer.invoke('save-setup-info', {
+            const success = await api.invoke('save-setup-info', {
                 geminiKey,
                 geminiVoice
             });
 
             if (success) {
                 // Send message to close setup and open main
-                ipcRenderer.send('setup-complete');
+                api.send('setup-complete');
             }
         }
     </script>

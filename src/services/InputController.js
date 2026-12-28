@@ -5,6 +5,19 @@ const path = require('path');
 let pythonProcess = null;
 let bridgeReady = false;
 let isRestarting = false;
+const pendingCommands = [];
+
+function flushPendingCommands() {
+    while (bridgeReady && pendingCommands.length > 0 && pythonProcess && pythonProcess.stdin && pythonProcess.stdin.writable) {
+        const next = pendingCommands.shift();
+        try {
+            pythonProcess.stdin.write(JSON.stringify(next) + '\n');
+        } catch {
+            pendingCommands.unshift(next);
+            break;
+        }
+    }
+}
 
 function getPythonCandidates() {
     const projectRoot = path.join(__dirname, '..', '..');
@@ -83,6 +96,7 @@ function startPythonBridge() {
                 const output = data.toString().trim();
                 if (output.includes('success') || output.includes('ready')) {
                     bridgeReady = true;
+                    flushPendingCommands();
                 }
                 console.log('Python Bridge:', output);
             });
@@ -149,14 +163,18 @@ function startPythonBridge() {
 }
 
 function sendCommand(command) {
-    if (!pythonProcess || !pythonProcess.stdin || pythonProcess.killed) {
-        console.warn('⚠️ Python bridge not running. Attempting to start...');
-        startPythonBridge();
+    if (!pythonProcess || !pythonProcess.stdin || pythonProcess.killed || !bridgeReady) {
+        if (pendingCommands.length < 50) pendingCommands.push(command);
+        if (!pythonProcess || pythonProcess.killed) {
+            console.warn('⚠️ Python bridge starting — command queued');
+            startPythonBridge();
+        }
         return;
     }
 
     // Check if stdin is writable
     if (!pythonProcess.stdin.writable) {
+        if (pendingCommands.length < 50) pendingCommands.push(command);
         console.warn('⚠️ Python bridge stdin not writable. Restarting...');
         cleanupPythonProcess();
         startPythonBridge();
@@ -169,7 +187,6 @@ function sendCommand(command) {
     } catch (err) {
         console.error('Failed to send command:', err.message);
         cleanupPythonProcess();
-        // Don't restart immediately to avoid spam
     }
 }
 

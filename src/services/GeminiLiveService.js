@@ -1,6 +1,6 @@
 const { WebSocket } = require('ws');
 const EventEmitter = require('events');
-const { LIVE_MODEL } = require('../../config/apiConfig');
+const { LIVE_MODEL, VAD_CONFIG } = require('../../config/apiConfig');
 
 class GeminiLiveService extends EventEmitter {
     constructor(apiKey, voiceName = 'Puck') {
@@ -17,6 +17,10 @@ class GeminiLiveService extends EventEmitter {
 
     setActionHandler(handler) {
         this.actionHandler = handler;
+    }
+
+    _setStatus(state, detail = '') {
+        this.emit('status', { state, detail });
     }
 
     setVisionEnabled(enabled) {
@@ -42,11 +46,13 @@ class GeminiLiveService extends EventEmitter {
         const url = `wss://${host}${wsPath}`;
 
         console.log(`[GeminiLive] Connecting (${this.model})...`);
+        this._setStatus('connecting', 'Connecting...');
 
         try {
             this.ws = new WebSocket(url);
         } catch (e) {
             console.error('[GeminiLive] WebSocket creation failed:', e.message);
+            this._setStatus('error', e.message);
             this.emit('error', e.message);
             return;
         }
@@ -67,6 +73,7 @@ class GeminiLiveService extends EventEmitter {
             console.log(`[GeminiLive] Disconnected. Code: ${code}, Reason: ${reasonStr}`);
             this.isActive = false;
             this.isReady = false;
+            this._setStatus('idle', 'Offline');
             this.emit('closed', { code, reason: reasonStr });
         });
 
@@ -74,17 +81,19 @@ class GeminiLiveService extends EventEmitter {
             console.error('[GeminiLive] Error:', err.message);
             this.isActive = false;
             this.isReady = false;
+            this._setStatus('error', err.message);
             this.emit('error', err.message);
         });
     }
 
     stop() {
         if (this.ws) {
-            try { this.ws.close(); } catch {}
+            try { this.ws.close(1000, 'User toggled off'); } catch {}
             this.ws = null;
         }
         this.isActive = false;
         this.isReady = false;
+        this._setStatus('idle', 'Offline');
     }
 
     sendAudioChunk(base64Audio) {
@@ -130,14 +139,13 @@ class GeminiLiveService extends EventEmitter {
                         }
                     }
                 },
-                // Low-latency VAD for spontaneous replies without waiting for long pauses
                 realtime_input_config: {
                     automatic_activity_detection: {
                         disabled: false,
-                        start_of_speech_sensitivity: 'START_SENSITIVITY_HIGH',
-                        end_of_speech_sensitivity: 'END_SENSITIVITY_HIGH',
-                        prefix_padding_ms: 60,
-                        silence_duration_ms: 150
+                        start_of_speech_sensitivity: VAD_CONFIG.startSensitivity,
+                        end_of_speech_sensitivity: VAD_CONFIG.endSensitivity,
+                        prefix_padding_ms: VAD_CONFIG.prefixPaddingMs,
+                        silence_duration_ms: VAD_CONFIG.silenceDurationMs
                     }
                 },
                 tools: [{
@@ -188,7 +196,7 @@ class GeminiLiveService extends EventEmitter {
                         },
                         {
                             name: 'write_note',
-                            description: 'Opens Notepad and writes the provided text into it.',
+                            description: 'Opens Notepad and pastes the provided text once Notepad is ready.',
                             parameters: {
                                 type: 'OBJECT',
                                 properties: {
@@ -212,11 +220,11 @@ class GeminiLiveService extends EventEmitter {
                         },
                         {
                             name: 'file_action',
-                            description: 'Read or write a file on disk.',
+                            description: 'Read or write a file inside allowed user directories.',
                             parameters: {
                                 type: 'OBJECT',
                                 properties: {
-                                    operation: { type: 'STRING', description: 'read or write' },
+                                    operation: { type: 'STRING', description: 'read, write, list, or mkdir' },
                                     path: { type: 'STRING', description: 'Target file path' },
                                     content: { type: 'STRING', description: 'Content when writing' }
                                 },
@@ -225,7 +233,7 @@ class GeminiLiveService extends EventEmitter {
                         },
                         {
                             name: 'run_shell',
-                            description: 'Run a terminal command (e.g. npm, git, code).',
+                            description: 'Run a terminal command (requires user confirmation).',
                             parameters: {
                                 type: 'OBJECT',
                                 properties: {
@@ -248,13 +256,16 @@ class GeminiLiveService extends EventEmitter {
 
             if (response.setupComplete) {
                 this.isReady = true;
+                this._setStatus('listening', 'Listening');
                 this.emit('ready');
                 return;
             }
 
             if (response.error) {
                 console.error('[GeminiLive] Server error:', JSON.stringify(response.error));
-                this.emit('error', response.error.message || 'Live API error');
+                const msg = response.error.message || 'Live API error';
+                this._setStatus('error', msg);
+                this.emit('error', msg);
                 return;
             }
 
@@ -265,10 +276,15 @@ class GeminiLiveService extends EventEmitter {
             if (response.serverContent) {
                 if (response.serverContent.interrupted) {
                     this.emit('interrupted');
+                    this._setStatus('listening', 'Listening');
+                }
+                if (response.serverContent.turnComplete) {
+                    this._setStatus('listening', 'Listening');
                 }
                 const parts = response.serverContent.modelTurn?.parts || [];
                 for (const part of parts) {
                     if (part.inlineData && part.inlineData.mimeType?.startsWith('audio/')) {
+                        this._setStatus('speaking', 'Speaking');
                         this.emit('audio', part.inlineData.data);
                     }
                 }
@@ -276,6 +292,25 @@ class GeminiLiveService extends EventEmitter {
         } catch (e) {
             console.error('[GeminiLive] Error parsing message:', e);
         }
+    }
+
+    async _waitForNotepadAndPaste(text) {
+        const EnhancedAutomationService = require('./EnhancedAutomationService');
+        const auto = new EnhancedAutomationService();
+        const deadline = Date.now() + 4500;
+
+        while (Date.now() < deadline) {
+            const win = await auto.findWindow('notepad');
+            if (win) {
+                try { await auto.focusWindow('notepad'); } catch {}
+                await new Promise(r => setTimeout(r, 150));
+                await this.actionHandler({ type: 'paste', text });
+                return;
+            }
+            await new Promise(r => setTimeout(r, 250));
+        }
+        // Only abort instead of pasting blindly into an unrelated focused window
+        console.warn('[GeminiLive] Notepad did not appear in time; paste skipped safely.');
     }
 
     async _executeTool(call) {
@@ -297,12 +332,12 @@ class GeminiLiveService extends EventEmitter {
                 return { output: output || 'Typed text' };
             }
             if (call.name === 'write_note') {
-                // Launch Notepad immediately and paste asynchronously without blocking Live reply
                 await this.actionHandler({ type: 'app', app: 'notepad' });
-                setTimeout(() => {
-                    this.actionHandler({ type: 'paste', text: call.args.text }).catch(() => {});
-                }, 1200);
-                return { output: 'Opening Notepad and writing your note.' };
+                // Wait for Notepad window asynchronously instead of blind setTimeout race
+                this._waitForNotepadAndPaste(call.args.text).catch((err) => {
+                    console.warn('[GeminiLive] write_note failed:', err.message);
+                });
+                return { output: 'Opening Notepad and waiting until ready to paste your note.' };
             }
             if (call.name === 'create_project') {
                 const output = await this.actionHandler({
@@ -340,7 +375,9 @@ class GeminiLiveService extends EventEmitter {
         const functionCalls = toolCall.functionCalls;
         if (!functionCalls || functionCalls.length === 0) return;
 
-        // Execute all requested tool calls concurrently for split-second response
+        const names = functionCalls.map(c => c.name).join(', ');
+        this._setStatus('executing', names);
+
         const responses = await Promise.all(
             functionCalls.map(async (call) => ({
                 name: call.name,

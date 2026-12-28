@@ -4,7 +4,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Companion - Debug Mode</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src 'self' https://cdnjs.cloudflare.com data:; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self';">
+    <title>AI Companion</title>
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 </head>
@@ -25,6 +26,25 @@
         <div id="speech-bubble" class="bubble">
             Hello! Debugging...
         </div>
+
+        <!-- Compact Voice State Indicator -->
+        <div id="voice-status-badge" style="
+            position: fixed;
+            bottom: 18px;
+            right: 78px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            font-family: 'Segoe UI', sans-serif;
+            background: rgba(15, 23, 42, 0.85);
+            color: #94a3b8;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            pointer-events: none;
+            z-index: 9999;
+            letter-spacing: 0.2px;
+            transition: all 0.2s ease;
+        ">Idle</div>
 
         <!-- Floating UI: Controls -->
         <div class="controls-overlay">
