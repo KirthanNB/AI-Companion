@@ -35,7 +35,7 @@ const TOOLS = [
         tier: 1,
         execution: 'sync',
         safety: 'safe',
-        description: 'Launch a desktop application (chrome, edge, notepad, calculator, vscode, terminal, explorer, spotify).',
+        description: 'Launch a desktop application (whatsapp, chrome, edge, notepad, calculator, vscode, terminal, explorer, spotify).',
         parameters: {
             type: 'OBJECT',
             properties: {
@@ -49,11 +49,12 @@ const TOOLS = [
         tier: 1,
         execution: 'sync',
         safety: 'safe',
-        description: 'Type text on the keyboard immediately.',
+        description: 'Type or paste text into the currently focused field/form immediately.',
         parameters: {
             type: 'OBJECT',
             properties: {
-                text: { type: 'STRING', description: 'The text to type' }
+                text: { type: 'STRING', description: 'The text to type or paste' },
+                pressEnter: { type: 'BOOLEAN', description: 'Optional: press Enter after typing' }
             },
             required: ['text']
         }
@@ -187,6 +188,109 @@ const TOOLS = [
             properties: {
                 reason: { type: 'STRING', description: 'Short reason for checking the screen' }
             }
+        }
+    },
+    {
+        name: 'press_key',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Press a key or hotkey combo immediately (e.g. ctrl+w to close tab, ctrl+t new tab, ctrl+tab switch tab, alt+f4 close window, enter, tab, escape).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                key: { type: 'STRING', description: 'Key or combo such as ctrl+w, ctrl+t, ctrl+shift+t, alt+f4, enter, tab, escape' },
+                repeat: { type: 'NUMBER', description: 'Optional repeat count (1-10), e.g. 3 to close 3 tabs' }
+            },
+            required: ['key']
+        }
+    },
+    {
+        name: 'click_at',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Move mouse smoothly and click on the screen like a human user. Coordinates x/y are normalized 0-1000 (0,0 top-left, 1000,1000 bottom-right).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                x: { type: 'NUMBER', description: 'Normalized X coordinate (0-1000). Omit to click current position.' },
+                y: { type: 'NUMBER', description: 'Normalized Y coordinate (0-1000). Omit to click current position.' },
+                button: { type: 'STRING', description: 'left, right, or middle (default left)' },
+                double: { type: 'BOOLEAN', description: 'True for double-click' }
+            }
+        }
+    },
+    {
+        name: 'drag_and_drop',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Smoothly drag and drop an element or file between two normalized 0-1000 screen coordinates.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                fromX: { type: 'NUMBER', description: 'Start X (0-1000)' },
+                fromY: { type: 'NUMBER', description: 'Start Y (0-1000)' },
+                toX: { type: 'NUMBER', description: 'Target X (0-1000)' },
+                toY: { type: 'NUMBER', description: 'Target Y (0-1000)' }
+            },
+            required: ['fromX', 'fromY', 'toX', 'toY']
+        }
+    },
+    {
+        name: 'scroll',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Scroll the active window smoothly.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                direction: { type: 'STRING', description: 'up, down, left, or right' },
+                amount: { type: 'NUMBER', description: 'Scroll steps (1-20, default 4)' }
+            },
+            required: ['direction']
+        }
+    },
+    {
+        name: 'focus_window',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Restore (if minimized) and bring an open application window to the front (e.g. Chrome, WhatsApp, Notepad, VS Code).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                title: { type: 'STRING', description: 'Partial window title to focus' }
+            },
+            required: ['title']
+        }
+    },
+    {
+        name: 'whatsapp_draft',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Open WhatsApp directly, open the specified contact chat, and type the message WITHOUT sending it. Always call this first when asked to message someone on WhatsApp, then ask the user for permission before calling whatsapp_send.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                contact: { type: 'STRING', description: 'Contact name to search and open in WhatsApp (e.g. Rohith)' },
+                message: { type: 'STRING', description: 'Draft message text to type into the chat box (e.g. Are you free?)' }
+            },
+            required: ['contact', 'message']
+        }
+    },
+    {
+        name: 'whatsapp_send',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Send the currently drafted WhatsApp message. ONLY call this AFTER the user explicitly permits sending it (e.g. says yes, send it, go ahead).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {}
         }
     },
     {

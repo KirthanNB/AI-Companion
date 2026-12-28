@@ -6,6 +6,8 @@ const os = require('node:os');
 const apiConfig = require('../config/apiConfig');
 const { isAllowedPath, isSensitivePath, handleFileAction } = require('../src/tools/files');
 const { isDangerousCommand, truncateOutput, handleShellAction } = require('../src/tools/shell');
+const EnhancedAutomationService = require('../src/services/EnhancedAutomationService');
+const { getTool } = require('../src/core/ToolRegistry');
 const { getGeminiDeclarations, isBackgroundTool, requiresConfirmation } = require('../src/core/ToolRegistry');
 const AutomationRunner = require('../src/core/AutomationRunner');
 const { MemoryService, cosineSimilarity } = require('../src/core/MemoryService');
@@ -59,6 +61,23 @@ test('shell tool blocks destructive commands and truncates large output', async 
 
     const ok = await handleShellAction({ command: 'node -e "console.log(42)"', confirmed: true });
     assert.equal(ok, '42');
+});
+
+test('EnhancedAutomationService maps hotkey names to nut-js Key enum values', () => {
+    const auto = new EnhancedAutomationService();
+    assert.equal(typeof auto.mapKey('w'), 'number');
+    assert.equal(typeof auto.mapKey('t'), 'number');
+    assert.equal(typeof auto.mapKey('f'), 'number');
+    assert.equal(typeof auto.mapKey('v'), 'number');
+    assert.equal(typeof auto.mapKey('f4'), 'number');
+    assert.equal(typeof auto.mapKey('ctrl'), 'number');
+    assert.throws(() => auto.mapKey('nonexistent_key_xyz'), /Unsupported key name/);
+});
+
+test('ToolRegistry exposes fluent GUI and WhatsApp draft-confirm tools', () => {
+    for (const name of ['press_key', 'click_at', 'drag_and_drop', 'scroll', 'focus_window', 'whatsapp_draft', 'whatsapp_send']) {
+        assert.ok(getTool(name), `Missing tool: ${name}`);
+    }
 });
 
 test('ToolRegistry classifies sync vs background and safety flags', () => {

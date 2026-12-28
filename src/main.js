@@ -324,6 +324,35 @@ async function createProjectWorkflow({ name, description, projectType }) {
   };
 }
 
+// Shared fluent desktop input controller (single native nut-js instance, zero Python lag)
+let inputServiceInstance = null;
+let pendingWhatsAppDraft = null;
+
+function getInputService() {
+  if (!inputServiceInstance) {
+    const EnhancedAutomationService = require('./services/EnhancedAutomationService');
+    inputServiceInstance = new EnhancedAutomationService();
+  }
+  return inputServiceInstance;
+}
+
+function toScreenCoords(normX, normY) {
+  const { width, height } = require('electron').screen.getPrimaryDisplay().bounds;
+  const x = Math.max(0, Math.min(width - 1, Math.round((Number(normX) / 1000) * width)));
+  const y = Math.max(0, Math.min(height - 1, Math.round((Number(normY) / 1000) * height)));
+  return { x, y };
+}
+
+async function launchWhatsApp(shellApi) {
+  try {
+    await shellApi.openExternal('whatsapp:');
+    return 'desktop';
+  } catch {
+    await shellApi.openExternal('https://web.whatsapp.com');
+    return 'web';
+  }
+}
+
 // Extracted logic for reusability
 async function handlePerformAction(event, action) {
   const { shell } = require('electron'); // Ensure shell is available
@@ -368,6 +397,8 @@ async function handlePerformAction(event, action) {
         'file explorer': 'explorer.exe',
         'paint': 'mspaint.exe',
         'settings': 'ms-settings:',
+        'whatsapp': 'whatsapp:',
+        'whats app': 'whatsapp:',
         'chrome': 'chrome',
         'google chrome': 'chrome',
         'edge': 'msedge',
@@ -409,8 +440,12 @@ async function handlePerformAction(event, action) {
 
       const key = target || rawApp;
 
-      // URI protocols (e.g. ms-settings:, spotify:) open instantaneously via shell.openExternal
+      // URI protocols (e.g. ms-settings:, whatsapp:, spotify:) open instantaneously via shell.openExternal
       if (/^[a-zA-Z][a-zA-Z0-9+.-]*:$/.test(key)) {
+        if (key === 'whatsapp:') {
+          const mode = await launchWhatsApp(shell);
+          return `Launched WhatsApp (${mode})`;
+        }
         await shell.openExternal(key);
         return "Launched " + rawApp;
       }
@@ -460,39 +495,113 @@ async function handlePerformAction(event, action) {
       return "Launching " + rawApp;
     }
 
-    // Phase 7: Typing (Keyboard Simulation)
+    // Fluent native OS input actions (nut-js)
     if (action.type === 'type') {
-      const InputController = require('./services/InputController');
-      InputController.type(action.text);
-      return "Typing: " + action.text;
+      const input = getInputService();
+      await input.type(action.text, Boolean(action.pressEnter));
+      return "Typed: " + String(action.text || '').slice(0, 60);
     }
 
-    // [NEW] Paste Text
     if (action.type === 'paste') {
-        const { clipboard } = require('electron');
-        const InputController = require('./services/InputController');
-        
-        clipboard.writeText(action.text);
-        
-        // Ctrl + V
-        InputController.keyDown('ctrl');
-        setTimeout(() => InputController.pressKey('v'), 50);
-        setTimeout(() => InputController.keyUp('ctrl'), 100);
-        
-        return "Pasted text";
+      const input = getInputService();
+      await input.paste(action.text);
+      return "Pasted text";
     }
 
-    // Phase 8: Real-time Input
     if (action.type === 'pressKey') {
-      const InputController = require('./services/InputController');
-      InputController.pressKey(action.key);
-      return "Pressed " + action.key;
+      const input = getInputService();
+      const repeat = Math.max(1, Math.min(10, Number(action.repeat) || 1));
+      await input.pressKey(action.key, repeat);
+      return repeat > 1 ? `Pressed ${action.key} (${repeat}x)` : `Pressed ${action.key}`;
     }
 
     if (action.type === 'click') {
-      const InputController = require('./services/InputController');
-      InputController.click();
+      const input = getInputService();
+      if (action.x !== undefined && action.y !== undefined && action.x !== null && action.y !== null) {
+        const pt = toScreenCoords(action.x, action.y);
+        await input.click(pt.x, pt.y, action.button || 'left', Boolean(action.double));
+        return `Clicked (${pt.x}, ${pt.y})`;
+      }
+      await input.click(null, null, action.button || 'left', Boolean(action.double));
       return "Clicked mouse";
+    }
+
+    if (action.type === 'drag') {
+      const input = getInputService();
+      const from = toScreenCoords(action.fromX, action.fromY);
+      const to = toScreenCoords(action.toX, action.toY);
+      await input.dragAndDrop(from.x, from.y, to.x, to.y);
+      return `Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y})`;
+    }
+
+    if (action.type === 'scroll') {
+      const input = getInputService();
+      await input.scroll(action.direction || 'down', action.amount || 4);
+      return `Scrolled ${action.direction || 'down'}`;
+    }
+
+    if (action.type === 'focus_window') {
+      const input = getInputService();
+      const win = await input.focusWindow(action.title);
+      return win ? `Focused ${win.MainWindowTitle}` : `Window not found: ${action.title}`;
+    }
+
+    if (action.type === 'whatsapp_draft') {
+      const contact = String(action.contact || '').trim();
+      const message = String(action.message || '').trim();
+      if (!contact || !message) return 'Error: contact and message are required for whatsapp_draft';
+
+      const input = getInputService();
+      await launchWhatsApp(shell);
+
+      // Poll up to 7s until WhatsApp window is ready
+      const deadline = Date.now() + 7000;
+      let waWin = null;
+      while (Date.now() < deadline) {
+        waWin = await input.findWindow('whatsapp');
+        if (waWin) break;
+        await new Promise(r => setTimeout(r, 300));
+      }
+
+      if (!waWin) {
+        return 'WhatsApp opened, but the window did not appear in time. Wait a moment and ask again.';
+      }
+
+      await input.focusWindow('whatsapp');
+      await new Promise(r => setTimeout(r, 350));
+
+      // Search & open contact chat
+      await input.pressKey('ctrl+f');
+      await new Promise(r => setTimeout(r, 200));
+      await input.pressKey('ctrl+a');
+      await input.pressKey('backspace');
+      await input.paste(contact);
+      await new Promise(r => setTimeout(r, 850));
+
+      // Select top search result
+      await input.pressKey('down');
+      await new Promise(r => setTimeout(r, 120));
+      await input.pressKey('enter');
+      await new Promise(r => setTimeout(r, 450));
+
+      // Type draft message WITHOUT sending (no Enter)
+      await input.paste(message);
+      pendingWhatsAppDraft = { contact, message, createdAt: Date.now() };
+
+      return `Draft ready in WhatsApp for "${contact}": "${message}". DO NOT send yet — ask the user for permission to send, then call whatsapp_send only if they say yes.`;
+    }
+
+    if (action.type === 'whatsapp_send') {
+      if (!pendingWhatsAppDraft || Date.now() - pendingWhatsAppDraft.createdAt > 5 * 60 * 1000) {
+        return 'No active WhatsApp draft to send. Call whatsapp_draft first.';
+      }
+      const { contact, message } = pendingWhatsAppDraft;
+      const input = getInputService();
+      await input.focusWindow('whatsapp');
+      await new Promise(r => setTimeout(r, 150));
+      await input.pressKey('enter');
+      pendingWhatsAppDraft = null;
+      return `Sent WhatsApp message to "${contact}": "${message}"`;
     }
 
     // --- Files & Shell (sandboxed + user confirmation for risky actions) ---

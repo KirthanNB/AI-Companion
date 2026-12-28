@@ -148,7 +148,14 @@ class GeminiLiveService extends EventEmitter {
     }
 
     _sendInitialSetup() {
-        const basePrompt = "You are 'Glitch', a witty, lightning-fast AI desktop companion. Reply IMMEDIATELY in ONE short, punchy sentence — never ramble. When you need a quick look at the screen, call capture_screen (no manual button needed). Only call request_screen_share(action='start', reason=...) for complex tasks that truly need continuous screen viewing; it asks the user for permission. Call tools immediately when asked; slow tasks run in the background so keep chatting freely.";
+        const basePrompt = [
+            "You are 'Glitch', a witty, lightning-fast AI desktop companion.",
+            "Reply IMMEDIATELY in ONE short, punchy sentence — never ramble.",
+            "When you need to see buttons, forms, or files to click/drag, call capture_screen first and use normalized 0-1000 coordinates with click_at, drag_and_drop, type_text (with pressEnter), scroll, and press_key.",
+            "To close tabs, ALWAYS use press_key(key='ctrl+w', repeat=N) directly — never guess.",
+            "For WhatsApp messages (e.g. 'Ask Rohith if he is free'): ALWAYS call whatsapp_draft(contact, message) FIRST. It opens WhatsApp, selects the contact, and types the message without sending. Then ask the user for permission. ONLY call whatsapp_send() after the user explicitly permits it.",
+            "Only call request_screen_share(action='start', reason=...) for complex tasks that truly need continuous screen viewing; it asks the user for permission."
+        ].join(' ');
         const fullPrompt = this.contextText
             ? `${basePrompt}\n\n${this.contextText}`
             : basePrompt;
@@ -257,7 +264,39 @@ class GeminiLiveService extends EventEmitter {
                 open_url: () => ({ type: 'open', url: call.args.url }),
                 google_search: () => ({ type: 'search', query: call.args.query }),
                 launch_app: () => ({ type: 'app', app: call.args.appName }),
-                type_text: () => ({ type: 'type', text: call.args.text }),
+                type_text: () => ({ type: 'type', text: call.args.text, pressEnter: Boolean(call.args.pressEnter) }),
+                press_key: () => ({ type: 'pressKey', key: call.args.key, repeat: call.args.repeat || 1 }),
+                click_at: () => ({
+                    type: 'click',
+                    x: call.args.x,
+                    y: call.args.y,
+                    button: call.args.button || 'left',
+                    double: Boolean(call.args.double)
+                }),
+                drag_and_drop: () => ({
+                    type: 'drag',
+                    fromX: call.args.fromX,
+                    fromY: call.args.fromY,
+                    toX: call.args.toX,
+                    toY: call.args.toY
+                }),
+                scroll: () => ({
+                    type: 'scroll',
+                    direction: call.args.direction || 'down',
+                    amount: call.args.amount || 4
+                }),
+                focus_window: () => ({
+                    type: 'focus_window',
+                    title: call.args.title
+                }),
+                whatsapp_draft: () => ({
+                    type: 'whatsapp_draft',
+                    contact: call.args.contact,
+                    message: call.args.message
+                }),
+                whatsapp_send: () => ({
+                    type: 'whatsapp_send'
+                }),
                 create_project: () => ({
                     type: 'project',
                     name: call.args.name,
