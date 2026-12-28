@@ -5,12 +5,13 @@ const EnhancedAutomationService = require('../services/EnhancedAutomationService
 const { handleShellAction } = require('../tools/shell');
 const fs = require('fs');
 const path = require('path');
+const { AGENT_MODELS } = require('../../config/apiConfig');
 
 class GameAgent {
     constructor(apiKey, logger = console.log, captureFunction = null, speaker = null) {
         this.genAI = new GoogleGenerativeAI(apiKey);
-        // Updated Model List: Using actually available models
-        this.models = ["gemini-2.5-flash", "gemini-2.0-flash-exp", "gemini-2.0-flash"];
+        // Centralized model fallback list from config/apiConfig.js
+        this.models = [...AGENT_MODELS];
         this.currentModelIndex = 0;
         this.model = this.genAI.getGenerativeModel({ model: this.models[0] });
 

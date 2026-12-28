@@ -1,10 +1,11 @@
 const { ipcRenderer } = require('electron');
 // [REMOVED] Duplicate start logic. Combined into DOMContentLoaded below.
 const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { CHAT_MODEL, CHAT_MODEL_PRIORITIES } = require('../config/apiConfig');
 
 // --- Configuration ---
 // [DYNAMIC] Model will be selected based on API key permissions
-let GEMINI_MODEL = "gemini-3-flash-preview";
+let GEMINI_MODEL = CHAT_MODEL;
 // REPLACED ElevenLabs with Gemini Live
 const MEOW_SOUNDS = ["meow1.mp3", "meow2.mp3", "meow3.mp3"];
 
@@ -37,14 +38,8 @@ async function selectBestGeminiModel(apiKey) {
 
         const available = data.models.map(m => m.name.replace('models/', ''));
 
-        // Priority List (Best to Worst)
-        const priorities = [
-            "gemini-1.5-flash",
-            "gemini-1.5-flash-001",
-            "gemini-1.5-pro",
-            "gemini-pro",
-            "gemini-1.0-pro"
-        ];
+        // Priority List from centralized config/apiConfig.js
+        const priorities = [...CHAT_MODEL_PRIORITIES];
 
         // Also check if user has access to cool preview models and prioritize them
         const previews = available.filter(m => m.includes('gemini-3') || m.includes('gemini-2.5'));
@@ -81,8 +76,8 @@ async function selectBestGeminiModel(apiKey) {
         throw new Error("No compatible Gemini model found.");
 
     } catch (e) {
-        logToScreen(`❌ Model Discovery Failed: ${e.message}. Defaulting to gemini-1.5-flash`);
-        return "gemini-1.5-flash";
+        logToScreen(`❌ Model Discovery Failed: ${e.message}. Defaulting to ${CHAT_MODEL}`);
+        return CHAT_MODEL;
     }
 }
 

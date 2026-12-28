@@ -1,18 +1,18 @@
 # Dependencies
 node_modules/
 
-
 # Environment variables (IMPORTANT: Never commit API keys!)
 .env
+.env.*
+!.env.example
 
+# Python virtual environment
 venv/
-vision/
+__pycache__/
+*.py[cod]
 
 # Build outputs
 dist/
-# Build outputs
-dist/
-out/
 out/
 
 # Electron

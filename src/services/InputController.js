@@ -1,9 +1,27 @@
 const { spawn } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 
 let pythonProcess = null;
 let bridgeReady = false;
 let isRestarting = false;
+
+function getPythonCandidates() {
+    const projectRoot = path.join(__dirname, '..', '..');
+    const candidates = [];
+
+    // Prefer project virtual environment if present
+    const venvPython = process.platform === 'win32'
+        ? path.join(projectRoot, 'venv', 'Scripts', 'python.exe')
+        : path.join(projectRoot, 'venv', 'bin', 'python');
+
+    if (fs.existsSync(venvPython)) {
+        candidates.push(venvPython);
+    }
+
+    candidates.push('python', 'python3', 'py');
+    return candidates;
+}
 
 function cleanupPythonProcess() {
     if (pythonProcess) {
@@ -29,8 +47,8 @@ function startPythonBridge() {
     isRestarting = true;
     const scriptPath = path.join(__dirname, 'input_bridge.py');
 
-    // Try multiple Python commands (Windows compatibility)
-    const pythonCommands = ['python', 'python3', 'py'];
+    // Prefer project venv/, then fall back to system Python commands
+    const pythonCommands = getPythonCandidates();
     let attemptIndex = 0;
 
     function tryNextPython() {
@@ -186,10 +204,17 @@ const InputController = {
 
     keyUp: (key) => {
         sendCommand({ type: 'keyUp', key });
+    },
+
+    ensureStarted: () => {
+        startPythonBridge();
+    },
+
+    shutdown: () => {
+        cleanupPythonProcess();
     }
 };
 
-// Start immediately
-startPythonBridge();
+// Bridge starts lazily on first command (or via InputController.ensureStarted())
 
 module.exports = InputController;

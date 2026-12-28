@@ -1,5 +1,6 @@
 const { WebSocket } = require('ws');
 const EventEmitter = require('events');
+const { LIVE_MODEL } = require('../../config/apiConfig');
 
 class GeminiLiveService extends EventEmitter {
     constructor(apiKey, automationAgent, voiceName = "Puck") {
@@ -10,10 +11,8 @@ class GeminiLiveService extends EventEmitter {
         this.ws = null;
         this.isActive = false;
         this.actionHandler = async (action) => "Action handler not configured"; // [NEW] Default handler
-        // Updated to use a model available to the user. 
-        // Trying 'gemini-3-flash-preview' as it appears in the user's available models list.
-        // If this fails, 'gemini-2.5-flash-native-audio-latest' is another strong candidate.
-        this.model = 'gemini-2.5-flash-native-audio-preview-12-2025'; 
+        // Centralized realtime audio model from config/apiConfig.js
+        this.model = LIVE_MODEL;
         this.visionEnabled = false; // [NEW] Track vision permissions
     }
 

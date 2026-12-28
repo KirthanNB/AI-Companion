@@ -5,6 +5,28 @@ const fs = require('fs');
 // [FIX] Explicit path for production (.env is in app root, main.js is in src/)
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const CredentialService = require('./services/CredentialService');
+const { MAX_VISION_FILES } = require('../config/apiConfig');
+
+const APP_ICON_PATH = path.join(__dirname, '../build/icon.png');
+
+function pruneVisionFiles(visionDir, maxFiles = MAX_VISION_FILES) {
+  try {
+    const files = fs.readdirSync(visionDir)
+      .filter(f => f.startsWith('voice-vision-') && f.endsWith('.jpg'))
+      .map(f => ({
+        name: f,
+        fullPath: path.join(visionDir, f),
+        mtime: fs.statSync(path.join(visionDir, f)).mtimeMs
+      }))
+      .sort((a, b) => b.mtime - a.mtime);
+
+    for (const file of files.slice(maxFiles)) {
+      fs.unlinkSync(file.fullPath);
+    }
+  } catch (err) {
+    console.warn('Failed to prune old vision files:', err.message);
+  }
+}
 
 // [FIX] Separate Dev/Prod User Data to avoid Cache Locks and Conflicts
 if (!app.isPackaged) {
@@ -29,7 +51,7 @@ function createSetupWindow() {
       nodeIntegration: true,
       contextIsolation: false
     },
-    icon: path.join(__dirname, 'assets/icon.png'),
+    icon: APP_ICON_PATH,
     autoHideMenuBar: true
   });
 
@@ -59,7 +81,7 @@ function createMainWindow() {
       enableRemoteModule: true,
       backgroundThrottling: false
     },
-    icon: path.join(__dirname, 'assets/icon.png',),
+    icon: APP_ICON_PATH,
     skipTaskbar: true // Don't show in taskbar for overlay
   });
 
@@ -177,8 +199,12 @@ app.on('window-all-closed', () => {
 
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
+    createMainWindow();
   }
+});
+
+app.on('before-quit', () => {
+  stopBackgroundServices();
 });
 
 const Automation = require('./automation');
@@ -263,6 +289,7 @@ ipcMain.handle('capture-clean', async (event, options = { width: 1024, height: 5
         // Use JPEG extension
         const fileName = `voice-vision-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
         fs.writeFileSync(path.join(visionDir, fileName), Buffer.from(img, 'base64'));
+        pruneVisionFiles(visionDir);
         console.log(`📸 Voice Vision saved: ${fileName}`);
       } catch (err) {
         console.error("Failed to save voice vision:", err);
@@ -301,32 +328,41 @@ async function handlePerformAction(event, action) {
 
     // Phase 7: Desktop Control
     if (action.type === 'app') {
-      const { exec } = require('child_process');
-      const appName = action.app.toLowerCase();
-      let command = `start ${action.app}`;
+      const { spawn } = require('child_process');
+      const rawApp = String(action.app || '').trim();
+      const appName = rawApp.toLowerCase();
 
       const appMap = {
-        'calculator': 'calc',
-        'notepad': 'notepad',
+        'calculator': 'calc.exe',
+        'notepad': 'notepad.exe',
         'vscode': 'code',
         'vs code': 'code',
         'visual studio code': 'code',
-        'terminal': 'cmd',
-        'explorer': 'explorer',
-        'chrome': 'chrome'
+        'terminal': 'cmd.exe',
+        'explorer': 'explorer.exe',
+        'chrome': 'chrome.exe'
       };
 
-      if (appMap[appName]) {
-        command = `start ${appMap[appName]}`;
-      } else {
-        // Handle names with spaces by quoting
-        command = `start "" "${action.app}"`;
+      const target = appMap[appName];
+      if (!target) {
+        // Reject potentially unsafe strings containing shell metacharacters
+        if (!/^[a-zA-Z0-9._\- ]+$/.test(rawApp)) {
+          return `Blocked unsafe app name: ${rawApp}`;
+        }
       }
 
-      exec(command, (err) => {
-        if (err) console.error("Failed to launch app:", err);
+      const executable = target || rawApp;
+      const child = spawn(executable, [], {
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+        windowsHide: false
       });
-      return "Launching " + action.app;
+      child.on('error', (err) => {
+        console.error('Failed to launch app:', executable, err.message);
+      });
+      child.unref();
+      return "Launching " + rawApp;
     }
 
     // Phase 7: Typing (Keyboard Simulation)
@@ -482,6 +518,29 @@ ipcMain.on('audio-input-chunk', (event, chunk) => {
 
 let visionInterval = null;
 
+function stopBackgroundServices() {
+  if (visionInterval) {
+    clearInterval(visionInterval);
+    visionInterval = null;
+  }
+  if (geminiLiveInstance) {
+    try {
+      if (geminiLiveInstance.isActive) geminiLiveInstance.stop();
+    } catch (e) {
+      console.warn('Failed to stop GeminiLiveService:', e.message);
+    }
+    geminiLiveInstance = null;
+  }
+  if (gameAgentInstance) {
+    try {
+      if (gameAgentInstance.isActive) gameAgentInstance.stop();
+    } catch (e) {
+      console.warn('Failed to stop GameAgent:', e.message);
+    }
+    gameAgentInstance = null;
+  }
+}
+
 ipcMain.on('vision-mode-changed', (event, isActive) => {
    const service = getGeminiLiveService();
    service.setVisionEnabled(isActive); // [NEW] Enforce permissions
@@ -530,22 +589,17 @@ ipcMain.handle('stop-game-agent', async () => {
 });
 
 ipcMain.handle('save-setup-info', async (event, data) => {
-  const CredentialService = require('./services/CredentialService');
   CredentialService.saveCredentials(data);
   
-  // [NEW] Reset Gemini Live instance so it picks up the new voice/key on next use
-  if (geminiLiveInstance) {
-      if (geminiLiveInstance.isActive) geminiLiveInstance.stop();
-      geminiLiveInstance = null;
-      console.log('🔄 Gemini Service reset with new settings');
-  }
+  // Reset AI service instances so they pick up the new voice/key on next use
+  stopBackgroundServices();
+  console.log('🔄 AI services reset with new settings');
   
   return true;
 });
 
 // [NEW] Allow Setup Wizard to read existing keys for editing
 ipcMain.handle('get-saved-credentials', async () => {
-  const CredentialService = require('./services/CredentialService');
   return await CredentialService.loadCredentials();
 });
 
@@ -557,7 +611,6 @@ ipcMain.on('setup-complete', () => {
 });
 
 ipcMain.handle('reset-credentials', async () => {
-  const CredentialService = require('./services/CredentialService');
   CredentialService.clearCredentials();
   console.log('🧹 Credentials cleared. Relaunching...');
   app.relaunch();
@@ -566,6 +619,7 @@ ipcMain.handle('reset-credentials', async () => {
 
 ipcMain.handle('open-settings', () => {
   console.log('⚙️ Opening settings (Setup Wizard)...');
+  stopBackgroundServices();
   createSetupWindow();
   if (mainWindow) mainWindow.close();
 });
