@@ -10,7 +10,6 @@ const MEOW_SOUNDS = ["meow1.mp3", "meow2.mp3", "meow3.mp3"];
 
 // --- State ---
 let isListening = false;
-let isGameMode = false; // [NEW] Track game mode state
 let mediaRecorder = null;
 let audioChunks = [];
 let geminiKey = null;
@@ -33,7 +32,10 @@ async function selectBestGeminiModel(apiKey) {
         const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
         const data = await response.json();
 
-        if (!data.models) throw new Error("No models returned");
+        if (!response.ok || !data.models) {
+            const apiMsg = data?.error?.message || `HTTP ${response.status}`;
+            throw new Error(apiMsg);
+        }
 
         const available = data.models.map(m => m.name.replace('models/', ''));
 
@@ -94,21 +96,35 @@ let pcmProcessor = null;
 let micSource = null;
 let isVoiceMode = false;
 let nextPlayTime = 0;
+let activePlaybackSources = [];
 
 ipcRenderer.on('voice-mode-changed', async (event, isActive) => {
     isVoiceMode = isActive;
     const micBtn = document.getElementById('btn-mic');
     if (isActive) {
-        logToScreen("🎙️ Voice Mode Active");
-        showBubble("Listening... (Realtime)");
-        if(micBtn) micBtn.classList.add('listening');
+        logToScreen("🎙️ Voice Mode Active (Gemini Live)");
+        showBubble("Listening...");
+        if (micBtn) micBtn.classList.add('listening');
         startRealtimeAudio();
     } else {
         logToScreen("mic off");
         showBubble("Voice Mode Off");
-        if(micBtn) micBtn.classList.remove('listening');
+        if (micBtn) micBtn.classList.remove('listening');
         stopRealtimeAudio();
     }
+});
+
+ipcRenderer.on('voice-error', (_event, msg) => {
+    logToScreen(`❌ Live Voice Error: ${msg}`);
+    showBubble(`⚠️ ${msg}`);
+});
+
+ipcRenderer.on('voice-interrupted', () => {
+    for (const src of activePlaybackSources) {
+        try { src.stop(); } catch {}
+    }
+    activePlaybackSources = [];
+    nextPlayTime = playbackContext ? playbackContext.currentTime : 0;
 });
 
 async function startRealtimeAudio() {
@@ -129,8 +145,8 @@ async function startRealtimeAudio() {
         });
         
         micSource = pcmContext.createMediaStreamSource(stream);
-        // Create script processor: bufferSize, inputChannels, outputChannels
-        pcmProcessor = pcmContext.createScriptProcessor(4096, 1, 1);
+        // 1024-sample buffer @ 16kHz (~64ms) for snappy spontaneous replies
+        pcmProcessor = pcmContext.createScriptProcessor(1024, 1, 1);
         
         pcmProcessor.onaudioprocess = (e) => {
             if (!isVoiceMode) return;
@@ -210,6 +226,10 @@ ipcRenderer.on('play-audio-chunk', async (event, base64) => {
         const source = playbackContext.createBufferSource();
         source.buffer = buffer;
         source.connect(playbackContext.destination);
+        activePlaybackSources.push(source);
+        source.onended = () => {
+            activePlaybackSources = activePlaybackSources.filter(s => s !== source);
+        };
         
         const now = playbackContext.currentTime;
         const start = Math.max(now, nextPlayTime);
@@ -253,11 +273,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         geminiKey = await ipcRenderer.invoke('get-env', 'GEMINI_API_KEY');
         logToScreen(`✅ Keys Loaded.`);
 
-        // [NEW] Select Best Model Dynamically
+        // Single brain: Gemini Live handles voice, decisions, vision, and tool calls directly.
         if (geminiKey) {
             logToScreen(`🔑 Using Key (ends in ...${geminiKey.slice(-4)})`);
-            GEMINI_MODEL = await selectBestGeminiModel(geminiKey);
-            logToScreen(`🤖 Active Model: ${GEMINI_MODEL}`);
+            logToScreen(`🤖 Single Brain: Gemini Live`);
         }
 
     } catch (e) {
@@ -296,56 +315,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             debugBtn.addEventListener('click', () => toggleDebug(debugBtn));
             debugBtn.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
             debugBtn.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
-        }
-
-        // [NEW] Setup Game Mode Toggle
-        const gameModeBtn = document.getElementById('btn-game-mode');
-        const agentPanel = document.getElementById('agent-panel');
-        const agentInput = document.getElementById('agent-input');
-        const btnStart = document.getElementById('btn-start-agent');
-        const btnStop = document.getElementById('btn-stop-agent');
-        const statusDiv = document.getElementById('agent-status');
-
-        if (gameModeBtn && agentPanel) {
-            gameModeBtn.addEventListener('click', () => {
-                const isVisible = agentPanel.style.display === 'block';
-                agentPanel.style.display = isVisible ? 'none' : 'block';
-                if (!isVisible && agentInput) agentInput.focus();
-                showBubble(isVisible ? "Agent Panel OFF 🤫" : "Agent Panel ON 🤖");
-            });
-            gameModeBtn.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
-            gameModeBtn.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
-
-            // Hover effects for the Panel itself so we can click inside it
-            agentPanel.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
-            agentPanel.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
-
-            // Start/Stop Logic
-            if (btnStart) {
-                btnStart.addEventListener('click', async () => {
-                    const instruction = agentInput.value.trim();
-                    if (!instruction) {
-                        statusDiv.textContent = "Enter instruction!";
-                        statusDiv.style.color = "yellow";
-                        return;
-                    }
-                    statusDiv.textContent = "Agent Active 🟢";
-                    statusDiv.style.color = "#4ade80";
-                    isGameMode = true;
-                    gameModeBtn.style.background = '#4ade80';
-                    document.body.classList.add('agent-active');
-                    await ipcRenderer.invoke('start-game-agent', instruction);
-                });
-            }
-            if (btnStop) {
-                btnStop.addEventListener('click', async () => {
-                    isGameMode = false;
-                    gameModeBtn.style.background = '#cd5c5c';
-                    document.body.classList.remove('agent-active');
-                    statusDiv.textContent = "Stopped 🔴";
-                    await ipcRenderer.invoke('stop-game-agent');
-                });
-            }
         }
     }
 

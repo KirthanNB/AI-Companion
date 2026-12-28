@@ -4,7 +4,6 @@ const path = require('path');
 const fs = require('fs');
 // [FIX] Explicit path for production (.env is in app root, main.js is in src/)
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
-const CredentialService = require('./services/CredentialService');
 const { MAX_VISION_FILES } = require('../config/apiConfig');
 
 const APP_ICON_PATH = path.join(__dirname, '../build/icon.png');
@@ -34,6 +33,9 @@ if (!app.isPackaged) {
   app.setPath('userData', userDataPath + '-dev');
   console.log('🚧 Running in Dev Mode: Using separate data folder:', app.getPath('userData'));
 }
+
+// Load CredentialService AFTER userData path is set so dev/prod stores stay separate
+const CredentialService = require('./services/CredentialService');
 
 
 let mainWindow;
@@ -206,61 +208,6 @@ app.on('before-quit', () => {
   stopBackgroundServices();
 });
 
-const Automation = require('./automation');
-const GameAgent = require('./ai/GameAgent');
-
-let gameAgentInstance = null;
-
-// [NEW] Clean Capture Logic for the Agent
-async function cleanCapture(options) {
-  if (!mainWindow) return null;
-
-  // Hide overlay to prevent AI from clicking its own UI
-  mainWindow.setOpacity(0);
-  await new Promise(r => setTimeout(r, 60)); // Wait for redraw
-
-  const { captureScreen } = require('./services/ScreenObserver');
-  const img = await captureScreen(options);
-
-  mainWindow.setOpacity(1);
-  return img;
-}
-
-function getGameAgent() {
-  if (!gameAgentInstance) {
-    try {
-      console.log('🎯 Creating GameAgent instance...');
-      gameAgentInstance = new GameAgent(
-        process.env.GEMINI_API_KEY,
-        (msg) => {
-          // Logger: Send to all windows for log display
-          BrowserWindow.getAllWindows().forEach(win => {
-            win.webContents.send('agent-log', msg);
-          });
-          console.log(msg);
-        },
-        cleanCapture,
-        (text) => {
-          // Prefer active Gemini Live voice for a single consistent voice;
-          // fall back to renderer system TTS only when Live is inactive.
-          if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.speakText(text)) {
-            return;
-          }
-          BrowserWindow.getAllWindows().forEach(win => {
-            win.webContents.send('agent-speak', text);
-          });
-        }
-      );
-      console.log('✅ GameAgent created successfully');
-    } catch (error) {
-      console.error('❌ Failed to create GameAgent:', error.message);
-      console.error('Stack:', error.stack);
-      throw error;
-    }
-  }
-  return gameAgentInstance;
-}
-
 // IPC handlers
 ipcMain.handle('get-env', (event, key) => {
   return process.env[key];
@@ -303,24 +250,6 @@ ipcMain.handle('capture-clean', async (event, options = { width: 1024, height: 5
   }
   return null;
 });
-
-// Retain at most MAX_VISION_FILES timestamped captures on disk
-function pruneVisionFiles(visionDir) {
-  try {
-    const { MAX_VISION_FILES } = require('../config/apiConfig');
-    const maxFiles = MAX_VISION_FILES || 20;
-    const files = fs.readdirSync(visionDir)
-      .filter(f => /\.(jpg|jpeg|png)$/i.test(f) && f !== 'latest_vision_capture.jpg')
-      .map(f => ({ name: f, mtime: fs.statSync(path.join(visionDir, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-
-    for (const old of files.slice(maxFiles)) {
-      fs.unlinkSync(path.join(visionDir, old.name));
-    }
-  } catch (err) {
-    console.warn('Vision pruning skipped:', err.message);
-  }
-}
 
 async function createProjectWorkflow({ name, description, projectType }) {
   const ProjectScaffoldService = require('./services/ProjectScaffoldService');
@@ -388,27 +317,99 @@ async function handlePerformAction(event, action) {
         'vs code': 'code',
         'visual studio code': 'code',
         'terminal': 'cmd.exe',
+        'cmd': 'cmd.exe',
+        'powershell': 'powershell.exe',
         'explorer': 'explorer.exe',
-        'chrome': 'chrome.exe'
+        'file explorer': 'explorer.exe',
+        'paint': 'mspaint.exe',
+        'settings': 'ms-settings:',
+        'chrome': 'chrome',
+        'google chrome': 'chrome',
+        'edge': 'msedge',
+        'microsoft edge': 'msedge',
+        'msedge': 'msedge',
+        'spotify': 'spotify',
+        'firefox': 'firefox',
+        'brave': 'brave'
+      };
+
+      const candidatePaths = {
+        chrome: [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe')
+        ],
+        msedge: [
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+        ],
+        spotify: [
+          path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe'),
+          path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'Spotify.exe')
+        ],
+        firefox: [
+          'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+          'C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe'
+        ],
+        brave: [
+          'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+          path.join(process.env.LOCALAPPDATA || '', 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+        ]
       };
 
       const target = appMap[appName];
-      if (!target) {
-        // Reject potentially unsafe strings containing shell metacharacters
-        if (!/^[a-zA-Z0-9._\- ]+$/.test(rawApp)) {
-          return `Blocked unsafe app name: ${rawApp}`;
-        }
+      if (!target && !/^[a-zA-Z0-9._\- ]+$/.test(rawApp)) {
+        return `Blocked unsafe app name: ${rawApp}`;
       }
 
-      const executable = target || rawApp;
-      const child = spawn(executable, [], {
+      const key = target || rawApp;
+
+      // URI protocols (e.g. ms-settings:, spotify:) open instantaneously via shell.openExternal
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:$/.test(key)) {
+        await shell.openExternal(key);
+        return "Launched " + rawApp;
+      }
+
+      // Check known Windows install paths first (fastest, zero ENOENT)
+      const knownPaths = candidatePaths[key] || [];
+      const foundExe = knownPaths.find(p => p && fs.existsSync(p));
+      if (foundExe) {
+        const child = spawn(foundExe, [], {
+          detached: true,
+          stdio: 'ignore',
+          shell: false,
+          windowsHide: false
+        });
+        child.on('error', (err) => {
+          console.error('Failed to launch app:', foundExe, err.message);
+        });
+        child.unref();
+        return "Launched " + rawApp;
+      }
+
+      // Fallback on Windows: use `cmd /c start "" <app>` so App Paths Registry works
+      if (process.platform === 'win32') {
+        const child = spawn('cmd.exe', ['/c', 'start', '""', key], {
+          detached: true,
+          stdio: 'ignore',
+          shell: false,
+          windowsHide: true
+        });
+        child.on('error', (err) => {
+          console.error('Failed to launch app via start:', key, err.message);
+        });
+        child.unref();
+        return "Launched " + rawApp;
+      }
+
+      const child = spawn(key, [], {
         detached: true,
         stdio: 'ignore',
         shell: false,
         windowsHide: false
       });
       child.on('error', (err) => {
-        console.error('Failed to launch app:', executable, err.message);
+        console.error('Failed to launch app:', key, err.message);
       });
       child.unref();
       return "Launching " + rawApp;
@@ -489,36 +490,44 @@ ipcMain.handle('create-project', async (event, { name, description, projectType 
   }
 });
 
-// Game Agent IPC
-ipcMain.handle('start-game-agent', async (event, instruction) => {
-  const agent = getGameAgent();
-  agent.start(instruction);
-  return "Game Agent Started";
-});
-
 // Gemini Live Voice Mode Setup
 let geminiLiveInstance = null;
 function getGeminiLiveService() {
   if (!geminiLiveInstance) {
     const GeminiLiveService = require('./services/GeminiLiveService');
-    const agent = getGameAgent();
-    // [NEW] Pass voice preference
     const voiceName = process.env.GEMINI_VOICE_NAME || "Puck";
-    geminiLiveInstance = new GeminiLiveService(process.env.GEMINI_API_KEY, agent, voiceName);
-    
-    // Wire up audio output
+    geminiLiveInstance = new GeminiLiveService(process.env.GEMINI_API_KEY, voiceName);
+
     geminiLiveInstance.on('audio', (data) => {
       if (mainWindow) {
         mainWindow.webContents.send('play-audio-chunk', data);
       }
     });
 
-    // [FIX] Use synchronous handler instead of event to ensure AI waits for result
-    geminiLiveInstance.setActionHandler(async (action) => {
-        // console.log(`[GeminiLive] Executing Action:`, action);
-        return await handlePerformAction(null, action);
+    geminiLiveInstance.on('interrupted', () => {
+      if (mainWindow) {
+        mainWindow.webContents.send('voice-interrupted');
+      }
     });
 
+    geminiLiveInstance.on('error', (msg) => {
+      if (mainWindow) {
+        mainWindow.webContents.send('voice-error', msg);
+      }
+    });
+
+    geminiLiveInstance.on('closed', ({ code, reason }) => {
+      if (mainWindow) {
+        mainWindow.webContents.send('voice-mode-changed', false);
+        if (code !== 1000 && reason) {
+          mainWindow.webContents.send('voice-error', `Live disconnected (${code}): ${reason}`);
+        }
+      }
+    });
+
+    geminiLiveInstance.setActionHandler(async (action) => {
+      return await handlePerformAction(null, action);
+    });
   }
   return geminiLiveInstance;
 }
@@ -560,14 +569,6 @@ function stopBackgroundServices() {
       console.warn('Failed to stop GeminiLiveService:', e.message);
     }
     geminiLiveInstance = null;
-  }
-  if (gameAgentInstance) {
-    try {
-      if (gameAgentInstance.isActive) gameAgentInstance.stop();
-    } catch (e) {
-      console.warn('Failed to stop GameAgent:', e.message);
-    }
-    gameAgentInstance = null;
   }
 }
 
@@ -629,12 +630,6 @@ ipcMain.on('vision-mode-changed', (event, isActive) => {
    }
 });
 // End Gemini Live Setup
-
-ipcMain.handle('stop-game-agent', async () => {
-  const agent = getGameAgent();
-  agent.stop();
-  return "Game Agent Stopped";
-});
 
 ipcMain.handle('save-setup-info', async (event, data) => {
   CredentialService.saveCredentials(data);
