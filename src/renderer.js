@@ -238,13 +238,28 @@ document.addEventListener('DOMContentLoaded', async () => {
             roamBtn.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
         }
 
-        // [NEW] Setup Vision Toggle
-        const visionBtn = document.getElementById('btn-vision');
-        if (visionBtn) {
-            visionBtn.addEventListener('click', () => toggleVision(visionBtn));
-            visionBtn.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
-            visionBtn.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
+        // Minimal Screen Share Pill (auto-shown only when live sharing is approved)
+        const sharePill = document.getElementById('screen-share-pill');
+        if (sharePill) {
+            sharePill.addEventListener('click', () => {
+                isVisionActive = false;
+                api.send('vision-mode-changed', false);
+                sharePill.style.display = 'none';
+                showBubble('Screen sharing stopped');
+            });
+            sharePill.addEventListener('mouseenter', () => setIgnoreMouseEvents(false));
+            sharePill.addEventListener('mouseleave', () => setIgnoreMouseEvents(true));
         }
+
+        api.on('screen-share-changed', (active) => {
+            isVisionActive = Boolean(active);
+            if (sharePill) {
+                sharePill.style.display = isVisionActive ? 'block' : 'none';
+            }
+            if (isVisionActive) {
+                showBubble('Live screen share ON');
+            }
+        });
 
         // [NEW] Setup Debug Toggle
         const debugBtn = document.getElementById('btn-debug');

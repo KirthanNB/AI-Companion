@@ -26,7 +26,8 @@ const RECEIVE_CHANNELS = new Set([
     'voice-error',
     'voice-interrupted',
     'play-audio-chunk',
-    'reset-ui-controls'
+    'reset-ui-controls',
+    'screen-share-changed'
 ]);
 
 contextBridge.exposeInMainWorld('companionAPI', {

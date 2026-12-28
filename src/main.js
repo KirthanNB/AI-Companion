@@ -36,6 +36,39 @@ if (!app.isPackaged) {
 
 // Load CredentialService AFTER userData path is set so dev/prod stores stay separate
 const CredentialService = require('./services/CredentialService');
+const AutomationRunner = require('./core/AutomationRunner');
+const { MemoryService } = require('./core/MemoryService');
+const { buildMemoryContext } = require('./core/ContextBuilder');
+const BrowserAutomationService = require('./services/BrowserAutomationService');
+
+const memoryService = new MemoryService({
+  filePath: path.join(app.getPath('userData'), 'memory.json'),
+  apiKey: process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || null
+});
+
+const browserService = new BrowserAutomationService({ headless: false });
+const automationRunner = new AutomationRunner();
+
+automationRunner.on('task-completed', (task) => {
+  console.log(`✅ [Task Done] ${task.id} (${task.name})`);
+  const summary = task.result ? String(task.result).slice(0, 180) : 'Completed.';
+  if (mainWindow) {
+    mainWindow.webContents.send('voice-status', { state: 'listening', label: `Done: ${task.name}` });
+  }
+  if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+    geminiLiveInstance.notify(`Background task ${task.name} finished: ${summary}`);
+  }
+});
+
+automationRunner.on('task-failed', (task) => {
+  console.error(`❌ [Task Failed] ${task.id} (${task.name}):`, task.error);
+  if (mainWindow) {
+    mainWindow.webContents.send('voice-error', `Task ${task.name} failed: ${task.error}`);
+  }
+  if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+    geminiLiveInstance.notify(`Background task ${task.name} failed: ${task.error}`);
+  }
+});
 
 
 let mainWindow;
@@ -506,6 +539,76 @@ async function handlePerformAction(event, action) {
       });
     }
 
+    if (action.type === 'browser') {
+      return await browserService.run(action);
+    }
+
+    if (action.type === 'memory_save') {
+      memoryService.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
+      return await memoryService.addMemory({ text: action.text, key: action.key || null });
+    }
+
+    if (action.type === 'memory_search') {
+      memoryService.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
+      const matches = await memoryService.search(action.query, { topK: 5 });
+      return matches.length > 0
+        ? matches.map((m) => `- ${m.text}`).join('\n')
+        : 'No matching memories found.';
+    }
+
+    if (action.type === 'list_tasks') {
+      const tasks = automationRunner.listTasks();
+      return tasks.length > 0
+        ? tasks.slice(0, 10).map((t) => `${t.id}: ${t.name} [${t.status}]`).join('\n')
+        : 'No background tasks yet.';
+    }
+
+    if (action.type === 'capture_screen') {
+      const { captureScreen } = require('./services/ScreenObserver');
+      const service = getGeminiLiveService();
+      if (mainWindow) {
+        mainWindow.setOpacity(0);
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      let img;
+      try {
+        img = await captureScreen({ width: 1024, height: 576, format: 'jpeg', quality: 72 });
+      } finally {
+        if (mainWindow) mainWindow.setOpacity(1);
+      }
+      if (service && service.isActive && service.isReady && img) {
+        service.sendImageChunk(img);
+        return 'Captured one screenshot and sent it to you.';
+      }
+      return 'Screenshot captured, but Live Voice is not ready yet.';
+    }
+
+    if (action.type === 'request_screen_share') {
+      const mode = String(action.action || 'start').toLowerCase();
+      if (mode === 'stop') {
+        setScreenShareActive(false);
+        return 'Live screen sharing stopped.';
+      }
+      if (visionInterval) {
+        return 'Live screen sharing is already active.';
+      }
+      const { dialog } = require('electron');
+      const confirm = await dialog.showMessageBox(mainWindow || undefined, {
+        type: 'question',
+        buttons: ['Allow Screen Share', 'Deny'],
+        defaultId: 1,
+        cancelId: 1,
+        title: 'AI Companion — Screen Share Request',
+        message: 'Allow Glitch to share your screen live?',
+        detail: String(action.reason || 'Glitch wants to watch your screen to help with this task.')
+      });
+      if (confirm.response !== 0) {
+        return 'User denied live screen sharing.';
+      }
+      setScreenShareActive(true);
+      return 'Live screen sharing started (changed frames only).';
+    }
+
     return "Unknown action";
   } catch (error) {
     console.error('Automation failed:', error);
@@ -532,7 +635,7 @@ let geminiLiveInstance = null;
 function getGeminiLiveService() {
   if (!geminiLiveInstance) {
     const GeminiLiveService = require('./services/GeminiLiveService');
-    const voiceName = process.env.GEMINI_VOICE_NAME || "Puck";
+    const voiceName = process.env.GEMINI_VOICE_NAME || "Aoede";
     geminiLiveInstance = new GeminiLiveService(process.env.GEMINI_API_KEY, voiceName);
 
     geminiLiveInstance.on('audio', (data) => {
@@ -571,6 +674,13 @@ function getGeminiLiveService() {
     geminiLiveInstance.setActionHandler(async (action) => {
       return await handlePerformAction(null, action);
     });
+
+    geminiLiveInstance.setAutomationRunner(automationRunner);
+
+    memoryService.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
+    buildMemoryContext(memoryService, { maxMemories: 5 })
+      .then((ctx) => geminiLiveInstance && geminiLiveInstance.setContextText(ctx))
+      .catch(() => {});
   }
   return geminiLiveInstance;
 }
@@ -617,64 +727,65 @@ function stopBackgroundServices() {
     const InputController = require('./services/InputController');
     InputController.shutdown();
   } catch {}
+  browserService.close().catch(() => {});
 }
 
-ipcMain.on('vision-mode-changed', (event, isActive) => {
-   const service = getGeminiLiveService();
-   service.setVisionEnabled(isActive); // [NEW] Enforce permissions
-   
-   if (isActive) {
-       console.log("👁️ Vision Mode Activated");
-       if (visionInterval) clearInterval(visionInterval);
-       
-       // Start Vision Loop (Every 2 seconds, deduplicated by pixel fingerprint)
-       lastVisionFingerprint = null;
-       visionInterval = setInterval(async () => {
-           try {
-                // If service isn't active, no need to capture
-                if (!service.isActive) return;
+function setScreenShareActive(isActive) {
+  const service = getGeminiLiveService();
+  service.setVisionEnabled(Boolean(isActive));
 
-                const { captureScreen, fingerprintDiff } = require('./services/ScreenObserver');
-                // Ambient live vision uses compact 768x432 JPEG q65 for low latency and token cost
-                const frame = await captureScreen({
-                    width: 768,
-                    height: 432,
-                    format: 'jpeg',
-                    quality: 65,
-                    includeFingerprint: true
-                });
+  if (mainWindow) {
+    mainWindow.webContents.send('screen-share-changed', Boolean(isActive));
+  }
 
-                // Skip unchanged frames (threshold ~1.5% mean pixel diff)
-                if (lastVisionFingerprint && fingerprintDiff(frame.fingerprint, lastVisionFingerprint) < 0.015) {
-                    return;
-                }
-                lastVisionFingerprint = frame.fingerprint;
+  if (isActive) {
+    console.log('👁️ Live Screen Share Activated');
+    if (visionInterval) clearInterval(visionInterval);
 
-                // Send to Gemini Live
-                service.sendImageChunk(frame.data);
+    lastVisionFingerprint = null;
+    visionInterval = setInterval(async () => {
+      try {
+        if (!service.isActive || !service.isReady) return;
 
-                // Optional async debug snapshot (disabled by default to avoid disk churn)
-                if (process.env.DEBUG_VISION === 'true') {
-                    const visionDir = path.join(__dirname, '..', 'vision');
-                    if (!fs.existsSync(visionDir)) fs.mkdirSync(visionDir, { recursive: true });
-                    await fs.promises.writeFile(
-                        path.join(visionDir, 'latest_vision_capture.jpg'),
-                        Buffer.from(frame.data, 'base64')
-                    );
-                }
+        const { captureScreen, fingerprintDiff } = require('./services/ScreenObserver');
+        const frame = await captureScreen({
+          width: 768,
+          height: 432,
+          format: 'jpeg',
+          quality: 65,
+          includeFingerprint: true
+        });
 
-           } catch (e) {
-               console.error("Vision Loop Error:", e);
-           }
-       }, 2000); 
+        if (lastVisionFingerprint && fingerprintDiff(frame.fingerprint, lastVisionFingerprint) < 0.015) {
+          return;
+        }
+        lastVisionFingerprint = frame.fingerprint;
+        service.sendImageChunk(frame.data);
 
-   } else {
-       console.log("👁️ Vision Mode Deactivated");
-       if (visionInterval) {
-           clearInterval(visionInterval);
-           visionInterval = null;
-       }
-   }
+        if (process.env.DEBUG_VISION === 'true') {
+          const visionDir = path.join(__dirname, '..', 'vision');
+          if (!fs.existsSync(visionDir)) fs.mkdirSync(visionDir, { recursive: true });
+          await fs.promises.writeFile(
+            path.join(visionDir, 'latest_vision_capture.jpg'),
+            Buffer.from(frame.data, 'base64')
+          );
+        }
+      } catch (e) {
+        console.error('Vision Loop Error:', e);
+      }
+    }, 2000);
+  } else {
+    console.log('👁️ Live Screen Share Deactivated');
+    if (visionInterval) {
+      clearInterval(visionInterval);
+      visionInterval = null;
+    }
+    lastVisionFingerprint = null;
+  }
+}
+
+ipcMain.on('vision-mode-changed', (_event, isActive) => {
+  setScreenShareActive(Boolean(isActive));
 });
 // End Gemini Live Setup
 

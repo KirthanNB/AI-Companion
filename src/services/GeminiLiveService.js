@@ -1,9 +1,10 @@
 const { WebSocket } = require('ws');
 const EventEmitter = require('events');
 const { LIVE_MODEL, VAD_CONFIG } = require('../../config/apiConfig');
+const { getGeminiDeclarations, isBackgroundTool } = require('../core/ToolRegistry');
 
 class GeminiLiveService extends EventEmitter {
-    constructor(apiKey, voiceName = 'Puck') {
+    constructor(apiKey, voiceName = 'Aoede') {
         super();
         this.apiKey = apiKey;
         this.voiceName = voiceName;
@@ -11,12 +12,38 @@ class GeminiLiveService extends EventEmitter {
         this.isActive = false;
         this.isReady = false;
         this.actionHandler = async () => 'Action handler not configured';
+        this.automationRunner = null;
+        this.contextText = '';
         this.model = LIVE_MODEL;
         this.visionEnabled = false;
     }
 
     setActionHandler(handler) {
         this.actionHandler = handler;
+    }
+
+    setAutomationRunner(runner) {
+        this.automationRunner = runner;
+    }
+
+    setContextText(text) {
+        this.contextText = String(text || '').trim();
+    }
+
+    notify(text) {
+        if (!text || !this.isActive || !this.isReady || !this.ws || this.ws.readyState !== 1) {
+            return false;
+        }
+        this.ws.send(JSON.stringify({
+            client_content: {
+                turns: [{
+                    role: 'user',
+                    parts: [{ text: `SYSTEM_UPDATE: Briefly inform the user: ${text}` }]
+                }],
+                turn_complete: true
+            }
+        }));
+        return true;
     }
 
     _setStatus(state, detail = '') {
@@ -42,7 +69,7 @@ class GeminiLiveService extends EventEmitter {
         if (this.isActive) return;
 
         const host = 'generativelanguage.googleapis.com';
-        const wsPath = `/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${this.apiKey}`;
+        const wsPath = `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${this.apiKey}`;
         const url = `wss://${host}${wsPath}`;
 
         console.log(`[GeminiLive] Connecting (${this.model})...`);
@@ -97,7 +124,7 @@ class GeminiLiveService extends EventEmitter {
     }
 
     sendAudioChunk(base64Audio) {
-        if (!this.isActive || !this.ws || this.ws.readyState !== 1) return;
+        if (!this.isActive || !this.isReady || !this.ws || this.ws.readyState !== 1) return;
         this.ws.send(JSON.stringify({
             realtime_input: {
                 media_chunks: [{
@@ -109,7 +136,7 @@ class GeminiLiveService extends EventEmitter {
     }
 
     sendImageChunk(base64Image) {
-        if (!this.isActive || !this.ws || this.ws.readyState !== 1) return;
+        if (!this.isActive || !this.isReady || !this.ws || this.ws.readyState !== 1) return;
         this.ws.send(JSON.stringify({
             realtime_input: {
                 media_chunks: [{
@@ -121,12 +148,17 @@ class GeminiLiveService extends EventEmitter {
     }
 
     _sendInitialSetup() {
+        const basePrompt = "You are 'Glitch', a witty, lightning-fast AI desktop companion. Reply IMMEDIATELY in ONE short, punchy sentence — never ramble. When you need a quick look at the screen, call capture_screen (no manual button needed). Only call request_screen_share(action='start', reason=...) for complex tasks that truly need continuous screen viewing; it asks the user for permission. Call tools immediately when asked; slow tasks run in the background so keep chatting freely.";
+        const fullPrompt = this.contextText
+            ? `${basePrompt}\n\n${this.contextText}`
+            : basePrompt;
+
         const setupMsg = {
             setup: {
                 model: `models/${this.model}`,
                 system_instruction: {
                     parts: [{
-                        text: "You are 'Glitch', a witty, lightning-fast AI desktop companion. Reply IMMEDIATELY in ONE short, punchy sentence — never ramble. Default Vision is OFF; if asked to look at the screen while off, quickly tell the user to tap the Eye icon. When executing commands (open_url, google_search, launch_app, type_text, write_note, create_project, file_action, run_shell), call tools immediately in parallel without waiting."
+                        text: fullPrompt
                     }]
                 },
                 generation_config: {
@@ -149,101 +181,7 @@ class GeminiLiveService extends EventEmitter {
                     }
                 },
                 tools: [{
-                    function_declarations: [
-                        {
-                            name: 'open_url',
-                            description: 'Open a website URL in the default browser immediately.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    url: { type: 'STRING', description: 'The URL to open (e.g. youtube.com)' }
-                                },
-                                required: ['url']
-                            }
-                        },
-                        {
-                            name: 'google_search',
-                            description: 'Search Google for a query immediately.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    query: { type: 'STRING', description: 'The search query' }
-                                },
-                                required: ['query']
-                            }
-                        },
-                        {
-                            name: 'launch_app',
-                            description: 'Launch a desktop application (chrome, edge, notepad, calculator, vscode, terminal, explorer, spotify).',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    appName: { type: 'STRING', description: 'Name of the app to launch' }
-                                },
-                                required: ['appName']
-                            }
-                        },
-                        {
-                            name: 'type_text',
-                            description: 'Type text on the keyboard immediately.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    text: { type: 'STRING', description: 'The text to type' }
-                                },
-                                required: ['text']
-                            }
-                        },
-                        {
-                            name: 'write_note',
-                            description: 'Opens Notepad and pastes the provided text once Notepad is ready.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    text: { type: 'STRING', description: 'The text to write in the note' }
-                                },
-                                required: ['text']
-                            }
-                        },
-                        {
-                            name: 'create_project',
-                            description: 'Scaffold a new coding project folder with README, open it in VS Code, and trigger IDE AI.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    name: { type: 'STRING', description: 'Project folder name' },
-                                    description: { type: 'STRING', description: 'Project requirements' },
-                                    projectType: { type: 'STRING', description: 'Optional type: website, nextjs, api, python, vue, electron, mobile, generic' }
-                                },
-                                required: ['name', 'description']
-                            }
-                        },
-                        {
-                            name: 'file_action',
-                            description: 'Read or write a file inside allowed user directories.',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    operation: { type: 'STRING', description: 'read, write, list, or mkdir' },
-                                    path: { type: 'STRING', description: 'Target file path' },
-                                    content: { type: 'STRING', description: 'Content when writing' }
-                                },
-                                required: ['operation', 'path']
-                            }
-                        },
-                        {
-                            name: 'run_shell',
-                            description: 'Run a terminal command (requires user confirmation).',
-                            parameters: {
-                                type: 'OBJECT',
-                                properties: {
-                                    command: { type: 'STRING', description: 'Shell command to execute' },
-                                    cwd: { type: 'STRING', description: 'Optional working directory' }
-                                },
-                                required: ['command']
-                            }
-                        }
-                    ]
+                    function_declarations: getGeminiDeclarations()
                 }]
             }
         };
@@ -315,22 +253,56 @@ class GeminiLiveService extends EventEmitter {
 
     async _executeTool(call) {
         try {
-            if (call.name === 'open_url') {
-                const output = await this.actionHandler({ type: 'open', url: call.args.url });
-                return { output: output || `Opened ${call.args.url}` };
-            }
-            if (call.name === 'google_search') {
-                const output = await this.actionHandler({ type: 'search', query: call.args.query });
-                return { output: output || `Searched ${call.args.query}` };
-            }
-            if (call.name === 'launch_app') {
-                const output = await this.actionHandler({ type: 'app', app: call.args.appName });
-                return { output: output || `Launched ${call.args.appName}` };
-            }
-            if (call.name === 'type_text') {
-                const output = await this.actionHandler({ type: 'type', text: call.args.text });
-                return { output: output || 'Typed text' };
-            }
+            const actionMap = {
+                open_url: () => ({ type: 'open', url: call.args.url }),
+                google_search: () => ({ type: 'search', query: call.args.query }),
+                launch_app: () => ({ type: 'app', app: call.args.appName }),
+                type_text: () => ({ type: 'type', text: call.args.text }),
+                create_project: () => ({
+                    type: 'project',
+                    name: call.args.name,
+                    description: call.args.description || '',
+                    projectType: call.args.projectType || null
+                }),
+                file_action: () => ({
+                    type: 'file',
+                    operation: call.args.operation,
+                    path: call.args.path,
+                    content: call.args.content
+                }),
+                run_shell: () => ({
+                    type: 'shell',
+                    command: call.args.command,
+                    cwd: call.args.cwd
+                }),
+                browser_task: () => ({
+                    type: 'browser',
+                    action: call.args.action,
+                    url: call.args.url,
+                    selector: call.args.selector,
+                    text: call.args.text
+                }),
+                memory_save: () => ({
+                    type: 'memory_save',
+                    key: call.args.key || null,
+                    text: call.args.text
+                }),
+                memory_search: () => ({
+                    type: 'memory_search',
+                    query: call.args.query
+                }),
+                list_tasks: () => ({ type: 'list_tasks' }),
+                capture_screen: () => ({
+                    type: 'capture_screen',
+                    reason: call.args.reason || ''
+                }),
+                request_screen_share: () => ({
+                    type: 'request_screen_share',
+                    action: call.args.action || 'start',
+                    reason: call.args.reason || 'Glitch wants to watch your screen to help with this task.'
+                })
+            };
+
             if (call.name === 'write_note') {
                 await this.actionHandler({ type: 'app', app: 'notepad' });
                 // Wait for Notepad window asynchronously instead of blind setTimeout race
@@ -339,33 +311,30 @@ class GeminiLiveService extends EventEmitter {
                 });
                 return { output: 'Opening Notepad and waiting until ready to paste your note.' };
             }
-            if (call.name === 'create_project') {
-                const output = await this.actionHandler({
-                    type: 'project',
-                    name: call.args.name,
-                    description: call.args.description || '',
-                    projectType: call.args.projectType || null
-                });
-                return typeof output === 'object' ? output : { output: output || `Created ${call.args.name}` };
+
+            const buildAction = actionMap[call.name];
+            if (!buildAction) {
+                return { error: `Unknown tool: ${call.name}` };
             }
-            if (call.name === 'file_action') {
-                const output = await this.actionHandler({
-                    type: 'file',
-                    operation: call.args.operation,
-                    path: call.args.path,
-                    content: call.args.content
+
+            const action = buildAction();
+
+            // Decoupled background execution so heavy tools never stall Live Voice
+            if (isBackgroundTool(call.name) && this.automationRunner) {
+                const task = this.automationRunner.enqueue({
+                    name: call.name,
+                    label: `${call.name}(${call.args?.name || call.args?.command || call.args?.action || call.args?.path || ''})`,
+                    run: () => this.actionHandler(action)
                 });
-                return { output: output || `File ${call.args.operation} done` };
+                return {
+                    status: 'started_in_background',
+                    taskId: task.id,
+                    output: `Started ${call.name} in the background (${task.id}). I'll let you know when it's done.`
+                };
             }
-            if (call.name === 'run_shell') {
-                const output = await this.actionHandler({
-                    type: 'shell',
-                    command: call.args.command,
-                    cwd: call.args.cwd
-                });
-                return { output: output || `Ran ${call.args.command}` };
-            }
-            return { error: `Unknown tool: ${call.name}` };
+
+            const output = await this.actionHandler(action);
+            return typeof output === 'object' ? output : { output: output || `${call.name} completed` };
         } catch (e) {
             return { error: e.message };
         }

@@ -1,22 +1,33 @@
 // config/apiConfig.js
-// Single source of truth for AI Companion's Gemini Live brain.
+// Single source of truth for AI Companion's Gemini models.
 // Override any setting via environment variables in .env.
 
 module.exports = {
     // Primary realtime audio + vision + tool-calling brain (WebSocket BidiGenerateContent)
     LIVE_MODEL:
         process.env.GEMINI_LIVE_MODEL ||
-        'gemini-2.5-flash-native-audio-preview-12-2025',
+        'gemini-live-1',
 
-    // Default voice persona for Gemini Live
-    DEFAULT_VOICE: process.env.GEMINI_VOICE_NAME || 'Puck',
+    // Optional background/extra-work models (planning, automation, summaries, multi-step tasks)
+    TASK_MODEL:
+        process.env.GEMINI_TASK_MODEL ||
+        'gemini-helium',
+
+    TASK_MODEL_PRIORITIES: [
+        process.env.GEMINI_TASK_MODEL || 'gemini-helium',
+        'gemini-hydrogen',
+    ],
+
+    // Default voice persona for Gemini Live (Female, Expressive)
+    DEFAULT_VOICE: process.env.GEMINI_VOICE_NAME || 'Aoede',
 
     // Max timestamped vision snapshots retained on disk when DEBUG_VISION=true
     MAX_VISION_FILES: 20,
 
     // Voice Activity Detection tuning (override via .env if you want faster/slower turns)
+    // Valid values: START_SENSITIVITY_HIGH | START_SENSITIVITY_LOW, END_SENSITIVITY_HIGH | END_SENSITIVITY_LOW
     VAD_CONFIG: {
-        startSensitivity: process.env.GEMINI_VAD_START || 'START_SENSITIVITY_MEDIUM',
+        startSensitivity: process.env.GEMINI_VAD_START || 'START_SENSITIVITY_HIGH',
         endSensitivity: process.env.GEMINI_VAD_END || 'END_SENSITIVITY_HIGH',
         prefixPaddingMs: Number(process.env.GEMINI_VAD_PREFIX_MS) || 80,
         silenceDurationMs: Number(process.env.GEMINI_VAD_SILENCE_MS) || 350,

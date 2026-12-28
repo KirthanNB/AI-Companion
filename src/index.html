@@ -24,27 +24,51 @@
 
         <!-- Dynamic Speech Bubble -->
         <div id="speech-bubble" class="bubble">
-            Hello! Debugging...
+            Hey! Ready when you are.
         </div>
 
-        <!-- Compact Voice State Indicator -->
+        <!-- Compact Voice State Indicator (subtle glass polish) -->
         <div id="voice-status-badge" style="
             position: fixed;
             bottom: 18px;
             right: 78px;
-            padding: 4px 10px;
+            padding: 5px 11px;
             border-radius: 999px;
             font-size: 11px;
             font-weight: 600;
-            font-family: 'Segoe UI', sans-serif;
-            background: rgba(15, 23, 42, 0.85);
-            color: #94a3b8;
-            border: 1px solid rgba(148, 163, 184, 0.3);
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: rgba(15, 23, 42, 0.72);
+            backdrop-filter: blur(10px);
+            color: #cbd5e1;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
             pointer-events: none;
             z-index: 9999;
             letter-spacing: 0.2px;
             transition: all 0.2s ease;
         ">Idle</div>
+
+        <!-- Minimal Screen Share Pill (only visible while sharing live) -->
+        <button id="screen-share-pill" style="
+            display: none;
+            position: fixed;
+            bottom: 50px;
+            right: 78px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: rgba(16, 185, 129, 0.18);
+            backdrop-filter: blur(10px);
+            color: #6ee7b7;
+            border: 1px solid rgba(52, 211, 153, 0.45);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+            cursor: pointer;
+            z-index: 9999;
+            letter-spacing: 0.2px;
+            transition: all 0.2s ease;
+        " title="Click to stop live screen sharing">● Sharing · Stop</button>
 
         <!-- Floating UI: Controls -->
         <div class="controls-overlay">
@@ -57,12 +81,8 @@
             <div id="actions-stack" class="actions-stack">
                 <!-- Visual Order: Bottom (Mic) to Top (Quit) -->
                 
-                <button id="btn-mic" class="action-btn mic-btn-style" title="Microphone">
+                <button id="btn-mic" class="action-btn mic-btn-style" title="Microphone (Glitch Live Brain)">
                     <i class="fas fa-microphone"></i>
-                </button>
-
-                <button id="btn-vision" class="action-btn" style="background: #666;" title="Toggle Screen Vision (Off)">
-                    <i class="fas fa-eye-slash"></i>
                 </button>
 
                 <button id="btn-settings" class="action-btn" style="background: #64748b;" title="Settings & Customization">
