@@ -149,12 +149,12 @@ class GeminiLiveService extends EventEmitter {
 
     _sendInitialSetup() {
         const basePrompt = [
-            "You are 'Glitch', a witty, lightning-fast AI desktop companion.",
-            "Reply IMMEDIATELY in ONE short, punchy sentence — never ramble.",
-            "When you need to see buttons, forms, or files to click/drag, call capture_screen first and use normalized 0-1000 coordinates with click_at, drag_and_drop, type_text (with pressEnter), scroll, and press_key.",
-            "To close tabs, ALWAYS use press_key(key='ctrl+w', repeat=N) directly — never guess.",
-            "For WhatsApp messages (e.g. 'Ask Rohith if he is free'): ALWAYS call whatsapp_draft(contact, message) FIRST. It opens WhatsApp, selects the contact, and types the message without sending. Then ask the user for permission. ONLY call whatsapp_send() after the user explicitly permits it.",
-            "Only call request_screen_share(action='start', reason=...) for complex tasks that truly need continuous screen viewing; it asks the user for permission."
+            "You are 'Glitch', a witty, capable AI desktop companion.",
+            "Reply concisely and naturally — never ramble.",
+            "For simple single actions (open an app/URL, Google search, press_key like ctrl+w to close tabs, memory save/search), execute them directly.",
+            "For ANY multi-step goal, form filling, searching inside an app, messaging someone, or interacting with screen UI: call execute_goal(goal) with the user's exact goal in plain English so the reasoning loop can observe the screen + UI tree, think step by step, verify each step, and recover automatically.",
+            "When the goal asks the user a question or requests permission, ask the user aloud and then forward their reply via respond_to_goal(reply).",
+            "If the user says stop/cancel during a goal, call stop_goal()."
         ].join(' ');
         const fullPrompt = this.contextText
             ? `${basePrompt}\n\n${this.contextText}`
@@ -266,6 +266,24 @@ class GeminiLiveService extends EventEmitter {
                 launch_app: () => ({ type: 'app', app: call.args.appName }),
                 type_text: () => ({ type: 'type', text: call.args.text, pressEnter: Boolean(call.args.pressEnter) }),
                 press_key: () => ({ type: 'pressKey', key: call.args.key, repeat: call.args.repeat || 1 }),
+                ui_list: () => ({
+                    type: 'ui_list',
+                    windowTitle: call.args.windowTitle || '',
+                    maxElements: call.args.maxElements || 50
+                }),
+                ui_click: () => ({
+                    type: 'ui_click',
+                    name: call.args.name,
+                    controlType: call.args.controlType || '',
+                    windowTitle: call.args.windowTitle || ''
+                }),
+                ui_fill: () => ({
+                    type: 'ui_fill',
+                    name: call.args.name || '',
+                    value: call.args.value,
+                    windowTitle: call.args.windowTitle || '',
+                    pressEnter: Boolean(call.args.pressEnter)
+                }),
                 click_at: () => ({
                     type: 'click',
                     x: call.args.x,
@@ -289,13 +307,16 @@ class GeminiLiveService extends EventEmitter {
                     type: 'focus_window',
                     title: call.args.title
                 }),
-                whatsapp_draft: () => ({
-                    type: 'whatsapp_draft',
-                    contact: call.args.contact,
-                    message: call.args.message
+                execute_goal: () => ({
+                    type: 'execute_goal',
+                    goal: call.args.goal
                 }),
-                whatsapp_send: () => ({
-                    type: 'whatsapp_send'
+                respond_to_goal: () => ({
+                    type: 'respond_to_goal',
+                    reply: call.args.reply
+                }),
+                stop_goal: () => ({
+                    type: 'stop_goal'
                 }),
                 create_project: () => ({
                     type: 'project',
