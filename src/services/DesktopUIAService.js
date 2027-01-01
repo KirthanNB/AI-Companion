@@ -7,7 +7,14 @@
 //   3. IsPassword safety guard (never reads or writes password fields).
 //   4. Readback verification (reports "verified" or "did nothing" after actions).
 
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
+
+// Refused shared multi-app frames (Freefall safety rule)
+const REFUSED_PROCESS_NAMES = new Set(['ApplicationFrameHost', 'WindowsTerminal']);
+
+function isRefusedProcess(procName) {
+    return REFUSED_PROCESS_NAMES.has(String(procName || '').trim());
+}
 
 function validateRef(ref) {
     if (typeof ref !== 'string') {
@@ -82,8 +89,8 @@ try {
   $createdAt = $p.StartTime.ToUniversalTime().ToString('o')
 } catch {}
 
-if ($procName -eq 'ApplicationFrameHost') {
-  @{ windowTitle = [string]$target.Current.Name; pid = $targetPid; hwnd = $targetHwnd; createdAt = $createdAt; refused = 'ApplicationFrameHost'; elements = @() } | ConvertTo-Json -Depth 3 -Compress
+if ($procName -eq 'ApplicationFrameHost' -or $procName -eq 'WindowsTerminal') {
+  @{ windowTitle = [string]$target.Current.Name; pid = $targetPid; hwnd = $targetHwnd; createdAt = $createdAt; refused = $procName; elements = @() } | ConvertTo-Json -Depth 3 -Compress
   exit 0
 }
 
@@ -284,21 +291,195 @@ if ('${mode}' -eq 'fill') {
 `;
 }
 
-function runPowerShell(script, timeoutMs = 8000) {
-    return new Promise((resolve, reject) => {
-        const encoded = Buffer.from(script, 'utf16le').toString('base64');
-        execFile(
+// Persistent PowerShell worker: loads UIAutomation .NET assemblies ONCE at BelowNormal priority
+// so snapshots run in ~100-300ms without spawning a new process or stuttering audio playback.
+const WORKER_BOOTSTRAP = `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$ErrorActionPreference = 'SilentlyContinue'
+try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if (-not $line) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    $script = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([string]$req.b64))
+    $out = Invoke-Expression $script
+    $resp = @{ id = $req.id; ok = $true; out = ($out -join "\`n") } | ConvertTo-Json -Compress -Depth 2
+  } catch {
+    $resp = @{ id = $req.id; ok = $false; err = $_.Exception.Message } | ConvertTo-Json -Compress -Depth 2
+  }
+  [Console]::Out.WriteLine($resp)
+  [Console]::Out.Flush()
+}
+`;
+
+class PersistentUIAWorker {
+    constructor() {
+        this.proc = null;
+        this.buffer = '';
+        this.nextId = 1;
+        this.pending = new Map();
+    }
+
+    _ensure() {
+        if (this.proc && !this.proc.killed && this.proc.stdin.writable) return;
+        const encoded = Buffer.from(WORKER_BOOTSTRAP, 'utf16le').toString('base64');
+        this.proc = spawn(
             'powershell.exe',
             ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-            { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
-            (err, stdout, stderr) => {
-                if (err) {
-                    return reject(new Error(stderr?.trim() || err.message));
-                }
-                resolve(String(stdout || '').trim());
-            }
+            { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }
         );
+        this.buffer = '';
+        this.proc.stdout.on('data', (chunk) => {
+            this.buffer += chunk.toString('utf8');
+            let idx;
+            while ((idx = this.buffer.indexOf('\n')) >= 0) {
+                const line = this.buffer.slice(0, idx).trim();
+                this.buffer = this.buffer.slice(idx + 1);
+                if (!line) continue;
+                try {
+                    const msg = JSON.parse(line);
+                    const entry = this.pending.get(msg.id);
+                    if (entry) {
+                        clearTimeout(entry.timer);
+                        this.pending.delete(msg.id);
+                        if (msg.ok) entry.resolve(String(msg.out || '').trim());
+                        else entry.reject(new Error(msg.err || 'UIA worker error'));
+                    }
+                } catch {}
+            }
+        });
+        this.proc.on('exit', () => {
+            for (const entry of this.pending.values()) {
+                clearTimeout(entry.timer);
+                entry.reject(new Error('UIA worker exited'));
+            }
+            this.pending.clear();
+            this.proc = null;
+        });
+    }
+
+    run(script, timeoutMs = 8000) {
+        this._ensure();
+        const id = this.nextId++;
+        const b64 = Buffer.from(script, 'utf8').toString('base64');
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error('UIA worker timed out'));
+            }, timeoutMs);
+            this.pending.set(id, { resolve, reject, timer });
+            this.proc.stdin.write(JSON.stringify({ id, b64 }) + '\n');
+        });
+    }
+
+    shutdown() {
+        if (this.proc) {
+            try { this.proc.kill(); } catch {}
+            this.proc = null;
+        }
+        for (const entry of this.pending.values()) {
+            clearTimeout(entry.timer);
+            entry.reject(new Error('UIA worker shut down'));
+        }
+        this.pending.clear();
+    }
+}
+
+const sharedWorker = new PersistentUIAWorker();
+
+function runPowerShell(script, timeoutMs = 8000) {
+    if (process.platform !== 'win32') {
+        return Promise.resolve('');
+    }
+    return sharedWorker.run(script, timeoutMs).catch(() => {
+        // One-shot stdin fallback (never uses -EncodedCommand so Windows CLI length limits cannot trigger)
+        return new Promise((resolve, reject) => {
+            const child = spawn(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', '-'],
+                { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+            );
+            let stdout = '';
+            let stderr = '';
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                try { child.kill(); } catch {}
+                reject(new Error('PowerShell UIA fallback timed out'));
+            }, timeoutMs);
+            child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+            child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+            child.on('error', (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(err);
+            });
+            child.on('close', (code) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (code !== 0 && !stdout.trim()) {
+                    return reject(new Error(stderr.trim() || `PowerShell exited with code ${code}`));
+                }
+                resolve(stdout.trim());
+            });
+            child.stdin.write(script + '\n');
+            child.stdin.end();
+        });
     });
+}
+
+function buildSwitchTabScript(tabQuery = '', windowTitle = 'Chrome') {
+    const safeTab = String(tabQuery || '').replace(/'/g, "''").toLowerCase();
+    const safeWin = String(windowTitle || 'Chrome').replace(/'/g, "''").toLowerCase();
+    return `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$ErrorActionPreference = 'SilentlyContinue'
+
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+$target = $null
+foreach ($w in $wins) {
+  if ($w.Current.Name -and $w.Current.Name.ToLower().Contains('${safeWin}')) {
+    $target = $w
+    break
+  }
+}
+if (-not $target) {
+  @{ ok = $false; detail = 'Browser window not found' } | ConvertTo-Json -Compress
+  exit 0
+}
+$tabCond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::TabItem
+)
+$tabs = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+$names = @()
+foreach ($t in $tabs) {
+  $n = [string]$t.Current.Name
+  if ($n) { $names += $n }
+  if ($n -and $n.ToLower().Contains('${safeTab}')) {
+    $sel = $null
+    if ($t.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+      $sel.Select()
+      @{ ok = $true; tab = $n } | ConvertTo-Json -Compress
+      exit 0
+    }
+    $inv = $null
+    if ($t.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
+      $inv.Invoke()
+      @{ ok = $true; tab = $n } | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+}
+@{ ok = $false; detail = "Tab '${safeTab}' not found"; available = ($names | Select-Object -First 15) } | ConvertTo-Json -Compress -Depth 3
+`;
 }
 
 class DesktopUIAService {
@@ -344,13 +525,13 @@ class DesktopUIAService {
             }
         }
 
-        if (parsed.refused === 'ApplicationFrameHost') {
+        if (parsed.refused) {
             return {
                 windowTitle: parsed.windowTitle || '',
                 elements: [],
                 tree: '',
                 needsVisionFallback: true,
-                reason: 'Refused shared ApplicationFrameHost frame; target the specific app window.'
+                reason: `Refused shared ${parsed.refused} frame; target the specific app window.`
             };
         }
 
@@ -521,6 +702,24 @@ class DesktopUIAService {
         this.invalidate();
         return `Filled ${el.role} "${el.name}" (${check.ref}) via paste fallback`;
     }
+    async switchTab(tabQuery, windowTitle = 'Chrome') {
+        const q = String(tabQuery || '').trim();
+        if (!q) throw new Error('Tab name is required.');
+        const raw = await this.execScript(buildSwitchTabScript(q, windowTitle), 6000);
+        const res = raw ? JSON.parse(raw) : { ok: false, detail: 'No response' };
+        this.invalidate();
+        if (!res.ok) {
+            const avail = Array.isArray(res.available) && res.available.length > 0
+                ? ` (open tabs: ${res.available.join(', ')})`
+                : '';
+            return `${res.detail || 'Tab not found'}${avail}`;
+        }
+        return `Switched to tab: ${res.tab}`;
+    }
+
+    shutdown() {
+        sharedWorker.shutdown();
+    }
 }
 
-module.exports = { DesktopUIAService, formatUIAElements, validateRef };
+module.exports = { DesktopUIAService, formatUIAElements, validateRef, isRefusedProcess, REFUSED_PROCESS_NAMES };

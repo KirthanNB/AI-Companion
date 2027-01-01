@@ -251,7 +251,7 @@ STRICT JSON ONLY:
             generationConfig: {
                 responseMimeType: 'application/json',
                 temperature: 0.1,
-                maxOutputTokens: 512
+                maxOutputTokens: 2048
             }
         });
 
@@ -262,30 +262,44 @@ STRICT JSON ONLY:
         let lastError = null;
         for (const model of candidates) {
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), STEP_TIMEOUT_MS);
-            try {
-                const resp = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body,
-                    signal: controller.signal
-                });
-                const data = await resp.json();
-                if (!resp.ok) {
-                    lastError = new Error(data?.error?.message || `HTTP ${resp.status} from ${model}`);
+            // Retry once on transient 503 / 429 "high demand" spikes before falling back
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), STEP_TIMEOUT_MS);
+                try {
+                    const resp = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body,
+                        signal: controller.signal
+                    });
+                    const data = await resp.json();
+                    if (!resp.ok) {
+                        const msg = data?.error?.message || `HTTP ${resp.status} from ${model}`;
+                        lastError = new Error(msg);
+                        if (this._cachedModel === model) this._cachedModel = null;
+                        const transient = resp.status === 503 || resp.status === 429 || /high demand|temporarily unavailable/i.test(msg);
+                        if (transient && attempt === 1) {
+                            await new Promise((r) => setTimeout(r, 800));
+                            continue;
+                        }
+                        break;
+                    }
+                    const tokens = data?.usageMetadata?.totalTokenCount;
+                    if (typeof tokens === 'number') {
+                        this.log(`📊 [GoalAgent:${model}] ${tokens} tokens`);
+                    }
+                    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+                    this._cachedModel = model;
+                    return JSON.parse(cleaned);
+                } catch (err) {
+                    lastError = err;
                     if (this._cachedModel === model) this._cachedModel = null;
-                    continue;
+                    break;
+                } finally {
+                    clearTimeout(timer);
                 }
-                const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
-                this._cachedModel = model;
-                return JSON.parse(cleaned);
-            } catch (err) {
-                lastError = err;
-                if (this._cachedModel === model) this._cachedModel = null;
-            } finally {
-                clearTimeout(timer);
             }
         }
 

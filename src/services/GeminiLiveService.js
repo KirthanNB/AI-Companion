@@ -151,7 +151,7 @@ class GeminiLiveService extends EventEmitter {
         const basePrompt = [
             "You are 'Glitch', a witty, lightning-fast AI desktop companion.",
             "Reply IMMEDIATELY in ONE short, punchy sentence — never ramble.",
-            "TIER 1 FIRST (instant): to open folders like Downloads, Documents, or Desktop, ALWAYS call open_folder directly (use inNewTab=true if asked to open in a new tab). To open a website, call open_url (uses the user's real Chrome). To bring an app to front, call focus_window.",
+            "TIER 1 FIRST (instant): to open folders like Downloads, Documents, Desktop, or custom names like Rohith, ALWAYS call open_folder directly (reuses existing Explorer tab by default). To switch Chrome tabs (e.g. Classroom, YouTube), ALWAYS call switch_tab(tabName) in ONE step — never guess ctrl+tab or ctrl+1..9. To open a website, call open_url. To bring an app to front, call focus_window.",
             "UI AUTOMATION (YouTube play, WhatsApp Web, forms, native apps): prefer execute_goal(goal) for fast batched multi-step goals (it can pause and ask the user mid-goal via respond_to_goal / stop_goal), or run_agent_task(goal=..., mode='desktop', windowTitle='Chrome'|'WhatsApp'|...) for strict Freefall-style UIA readback verification. Never guess pixel coordinates or invent ref IDs.",
             "When a goal asks the user a question or requests permission, ask aloud and forward their answer with respond_to_goal(reply). If the user says stop/cancel, call stop_goal().",
             "Only call request_screen_share(action='start', reason=...) if an app lacks accessibility IDs or truly needs live visual viewing; it asks the user for permission."
@@ -262,7 +262,8 @@ class GeminiLiveService extends EventEmitter {
         try {
             const actionMap = {
                 open_url: () => ({ type: 'open', url: call.args.url }),
-                open_folder: () => ({ type: 'open_folder', folder: call.args.folder, inNewTab: Boolean(call.args.inNewTab) }),
+                open_folder: () => ({ type: 'open_folder', folder: call.args.folder, newWindow: Boolean(call.args.newWindow), inNewTab: Boolean(call.args.inNewTab) }),
+                switch_tab: () => ({ type: 'switch_tab', tabName: call.args.tabName, windowTitle: call.args.windowTitle || 'Chrome' }),
                 google_search: () => ({ type: 'search', query: call.args.query }),
                 launch_app: () => ({ type: 'app', app: call.args.appName }),
                 type_text: () => ({ type: 'type', text: call.args.text, pressEnter: Boolean(call.args.pressEnter) }),

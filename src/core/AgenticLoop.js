@@ -30,34 +30,45 @@ async function callGeminiTaskModel({ apiKey, models = TASK_MODEL_PRIORITIES, pro
     let lastError = null;
 
     for (const model of models) {
-        try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-            const res = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                    generationConfig: {
-                        responseMimeType: 'application/json',
-                        temperature: 0.1
-                    }
-                })
-            });
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+                        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                        generationConfig: {
+                            responseMimeType: 'application/json',
+                            temperature: 0.1
+                        }
+                    })
+                });
 
-            if (!res.ok) {
-                lastError = new Error(`Model ${model} HTTP ${res.status}`);
-                continue;
+                if (!res.ok) {
+                    lastError = new Error(`Model ${model} HTTP ${res.status}`);
+                    if ((res.status === 503 || res.status === 429) && attempt === 1) {
+                        await new Promise((r) => setTimeout(r, 800));
+                        continue;
+                    }
+                    break;
+                }
+                const json = await res.json();
+                const tokens = json?.usageMetadata?.totalTokenCount;
+                if (typeof tokens === 'number') {
+                    console.log(`📊 [AgenticLoop:${model}] ${tokens} tokens`);
+                }
+                const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                if (!text) {
+                    lastError = new Error(`Model ${model} returned empty output.`);
+                    break;
+                }
+                return JSON.parse(text);
+            } catch (err) {
+                lastError = err;
+                break;
             }
-            const json = await res.json();
-            const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            if (!text) {
-                lastError = new Error(`Model ${model} returned empty output.`);
-                continue;
-            }
-            return JSON.parse(text);
-        } catch (err) {
-            lastError = err;
         }
     }
 
@@ -201,35 +212,43 @@ class AgenticLoop {
                     continue;
                 }
 
-                // 3. ACT on semantic ref (never blind coordinates)
+                // 3. ACT on semantic ref (auto re-snapshot once on stale_target instead of failing)
                 let outcome = '';
-                if (action === 'navigate' && effectiveMode === 'browser') {
-                    outcome = await this.browserService.run({ action: 'navigate', url: decision.url });
-                    outcome = outcome.split('\n')[0];
-                } else if (action === 'click_ref') {
-                    outcome = effectiveMode === 'desktop'
-                        ? await this.desktopUIAService.clickRef(decision.ref)
-                        : await this.browserService.clickRef(decision.ref);
-                } else if (action === 'fill_ref') {
-                    outcome = effectiveMode === 'desktop'
-                        ? await this.desktopUIAService.fillRef(decision.ref, decision.text || '', {
-                            pressEnter: Boolean(decision.pressEnter)
-                        })
-                        : await this.browserService.fillRef(decision.ref, decision.text || '', {
-                            pressEnter: Boolean(decision.pressEnter)
-                        });
-                } else if (action === 'press_key') {
-                    if (effectiveMode === 'browser') {
-                        outcome = await this.browserService.pressKey(decision.key || 'Enter');
+                try {
+                    if (action === 'navigate' && effectiveMode === 'browser') {
+                        outcome = await this.browserService.run({ action: 'navigate', url: decision.url });
+                        outcome = outcome.split('\n')[0];
+                    } else if (action === 'click_ref') {
+                        outcome = effectiveMode === 'desktop'
+                            ? await this.desktopUIAService.clickRef(decision.ref)
+                            : await this.browserService.clickRef(decision.ref);
+                    } else if (action === 'fill_ref') {
+                        outcome = effectiveMode === 'desktop'
+                            ? await this.desktopUIAService.fillRef(decision.ref, decision.text || '', {
+                                pressEnter: Boolean(decision.pressEnter)
+                            })
+                            : await this.browserService.fillRef(decision.ref, decision.text || '', {
+                                pressEnter: Boolean(decision.pressEnter)
+                            });
+                    } else if (action === 'press_key') {
+                        if (effectiveMode === 'browser') {
+                            outcome = await this.browserService.pressKey(decision.key || 'Enter');
+                        } else {
+                            const EnhancedAutomationService = require('../services/EnhancedAutomationService');
+                            const input = new EnhancedAutomationService();
+                            await input.pressKey(decision.key || 'enter');
+                            if (this.desktopUIAService?.invalidate) this.desktopUIAService.invalidate();
+                            outcome = `Pressed ${decision.key || 'enter'}`;
+                        }
                     } else {
-                        const EnhancedAutomationService = require('../services/EnhancedAutomationService');
-                        const input = new EnhancedAutomationService();
-                        await input.pressKey(decision.key || 'enter');
-                        if (this.desktopUIAService?.invalidate) this.desktopUIAService.invalidate();
-                        outcome = `Pressed ${decision.key || 'enter'}`;
+                        outcome = `Unsupported action: ${action}`;
                     }
-                } else {
-                    outcome = `Unsupported action: ${action}`;
+                } catch (actErr) {
+                    if (/stale/i.test(actErr.message)) {
+                        outcome = `Stale element (${actErr.message}); taking fresh snapshot to recover.`;
+                    } else {
+                        throw actErr;
+                    }
                 }
 
                 // 4. VERIFY happens via readback in the action outcome AND fresh snapshot on next loop!

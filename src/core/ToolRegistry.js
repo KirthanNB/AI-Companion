@@ -35,14 +35,30 @@ const TOOLS = [
         tier: 1,
         execution: 'sync',
         safety: 'safe',
-        description: 'Open a user folder in File Explorer (downloads, documents, desktop, pictures, videos, music, home, or a full allowed path). Set inNewTab=true to navigate inside an already-open Explorer tab instead of opening a new window.',
+        description: 'Open a user folder in File Explorer using smart local lookup (handles downloads, documents, desktop, or custom names like Rohith). Reuses an open Explorer window in a new tab by default unless newWindow=true.',
         parameters: {
             type: 'OBJECT',
             properties: {
-                folder: { type: 'STRING', description: 'Folder name (e.g. downloads, documents, desktop) or absolute path' },
-                inNewTab: { type: 'BOOLEAN', description: 'If true, opens the folder inside a new tab in the active File Explorer window' }
+                folder: { type: 'STRING', description: 'Folder name (e.g. downloads, documents, Rohith) or absolute path' },
+                newWindow: { type: 'BOOLEAN', description: 'Set true ONLY if the user explicitly asked for a new window' },
+                inNewTab: { type: 'BOOLEAN', description: 'Optional override for opening inside a new tab' }
             },
             required: ['folder']
+        }
+    },
+    {
+        name: 'switch_tab',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Switch directly to an open browser tab by partial title (e.g. "Classroom", "YouTube", "WhatsApp") using UIA TabItem lookup in ONE step — never guess ctrl+tab or ctrl+1..9.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                tabName: { type: 'STRING', description: 'Partial tab title to switch to' },
+                windowTitle: { type: 'STRING', description: 'Optional browser window title (default Chrome)' }
+            },
+            required: ['tabName']
         }
     },
     {

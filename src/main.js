@@ -42,6 +42,7 @@ const { buildMemoryContext } = require('./core/ContextBuilder');
 const PermissionService = require('./core/PermissionService');
 const { AgenticLoop } = require('./core/AgenticLoop');
 const { sanitizeTypedText } = require('./core/sanitize');
+const { resolveFolder } = require('./core/folderLookup');
 const { BrowserAutomationService } = require('./services/BrowserAutomationService');
 const { DesktopUIAService } = require('./services/DesktopUIAService');
 
@@ -553,28 +554,19 @@ async function handlePerformAction(event, action) {
     }
 
     if (action.type === 'open_folder') {
-      const os = require('os');
-      const raw = String(action.folder || '').trim();
-      const lower = raw.toLowerCase();
-      const home = os.homedir();
-      const folderMap = {
-        downloads: path.join(home, 'Downloads'),
-        download: path.join(home, 'Downloads'),
-        documents: path.join(home, 'Documents'),
-        docs: path.join(home, 'Documents'),
-        desktop: path.join(home, 'Desktop'),
-        pictures: path.join(home, 'Pictures'),
-        photos: path.join(home, 'Pictures'),
-        videos: path.join(home, 'Videos'),
-        music: path.join(home, 'Music'),
-        home
-      };
-      const resolved = folderMap[lower] || path.resolve(raw);
-      if (!fs.existsSync(resolved)) {
-        return `Folder not found: ${resolved}`;
+      const resolved = resolveFolder(action.folder);
+      if (!resolved) {
+        return `Folder not found: ${action.folder}`;
       }
-      if (action.inNewTab) {
-        const input = getInputService();
+      const input = getInputService();
+      const wantsNewWindow = Boolean(action.newWindow);
+      let explorerOpen = false;
+      if (!wantsNewWindow) {
+        try {
+          explorerOpen = Boolean(await input.findWindow('File Explorer'));
+        } catch {}
+      }
+      if ((action.inNewTab || explorerOpen) && !wantsNewWindow) {
         try {
           await input.focusWindow('File Explorer');
         } catch {}
@@ -587,12 +579,16 @@ async function handlePerformAction(event, action) {
         await new Promise((r) => setTimeout(r, 120));
         await input.pressKey('enter');
         desktopUIAService.invalidate();
-        return `Opened folder in new Explorer tab: ${resolved}`;
+        return `Opened folder in existing Explorer window (new tab): ${resolved}`;
       }
       const errMsg = await shell.openPath(resolved);
       if (errMsg) return `Failed to open folder: ${errMsg}`;
       desktopUIAService.invalidate();
       return `Opened folder in File Explorer: ${resolved}`;
+    }
+
+    if (action.type === 'switch_tab') {
+      return await desktopUIAService.switchTab(action.tabName, action.windowTitle || 'Chrome');
     }
 
     if (action.type === 'search') {
@@ -766,16 +762,16 @@ async function handlePerformAction(event, action) {
       return `Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y})`;
     }
 
-    // Semantic Windows UI Automation API actions (preferred over coordinate guessing)
+    // Semantic Windows UI Automation API actions (unified through DesktopUIAService so refMap stays in sync)
     if (action.type === 'ui_list') {
-      const uia = require('./services/UIAutomationService');
-      const res = await uia.listElements({
+      const snap = await desktopUIAService.snapshot({
         windowTitle: action.windowTitle || '',
-        maxElements: action.maxElements || 50
+        maxItems: action.maxElements || 50
       });
-      if (!res.success) return `UI list failed: ${res.error}`;
-      const summary = (res.elements || []).map(el => `[${el.controlType}] "${el.name}"`).join('; ');
-      return `Window "${res.window}" controls (${(res.elements || []).length}): ${summary || '(none found)'}`;
+      if (snap.needsVisionFallback) {
+        return `NEEDS_SCREEN_SHARE: ${snap.reason}`;
+      }
+      return `Window "${snap.windowTitle}" controls (${snap.elements.length}):\n${snap.tree.slice(0, 2600)}`;
     }
 
     if (action.type === 'ui_click') {
@@ -1130,6 +1126,7 @@ function stopBackgroundServices() {
     InputController.shutdown();
   } catch {}
   browserService.close().catch(() => {});
+  try { desktopUIAService.shutdown(); } catch {}
 }
 
 function setScreenShareActive(isActive) {

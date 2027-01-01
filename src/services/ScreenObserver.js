@@ -1,5 +1,22 @@
 const { desktopCapturer } = require('electron');
 
+// Password manager apps to redact/avoid capturing (Freefall privacy rule)
+const PASSWORD_MANAGER_KEYWORDS = [
+    '1password',
+    'bitwarden',
+    'keepassxc',
+    'keepass',
+    'dashlane',
+    'lastpass',
+    'proton pass',
+    'credential manager'
+];
+
+function isPasswordManagerTitle(title) {
+    const lower = String(title || '').toLowerCase();
+    return PASSWORD_MANAGER_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
 /**
  * Compute a lightweight grayscale fingerprint from an Electron NativeImage.
  * Avoids naive base64-length comparisons that miss layout changes.
@@ -87,4 +104,4 @@ async function captureScreen({
     }
 }
 
-module.exports = { captureScreen, computeFingerprint, fingerprintDiff };
+module.exports = { captureScreen, computeFingerprint, fingerprintDiff, isPasswordManagerTitle, PASSWORD_MANAGER_KEYWORDS };

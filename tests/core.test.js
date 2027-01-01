@@ -16,7 +16,9 @@ const GeminiLiveService = require('../src/services/GeminiLiveService');
 const PermissionService = require('../src/core/PermissionService');
 const { AgenticLoop } = require('../src/core/AgenticLoop');
 const { formatBrowserElements } = require('../src/services/BrowserAutomationService');
-const { formatUIAElements, DesktopUIAService, validateRef } = require('../src/services/DesktopUIAService');
+const { formatUIAElements, DesktopUIAService, validateRef, isRefusedProcess } = require('../src/services/DesktopUIAService');
+const { isPasswordManagerTitle } = require('../src/services/ScreenObserver');
+const { resolveFolder } = require('../src/core/folderLookup');
 const { sanitizeTypedText } = require('../src/core/sanitize');
 const fs = require('node:fs');
 
@@ -367,4 +369,28 @@ test('AgenticLoop serializes concurrent tasks so two desktop runs never collide'
         loop.run({ goal: 'SECOND', mode: 'desktop' })
     ]);
     assert.deepEqual(order, ['start:first', 'end:first', 'start:second', 'end:second']);
+});
+
+test('Freefall safety guards: refused shared frames and password-manager detection', () => {
+    assert.equal(isRefusedProcess('ApplicationFrameHost'), true);
+    assert.equal(isRefusedProcess('WindowsTerminal'), true);
+    assert.equal(isRefusedProcess('chrome'), false);
+
+    assert.equal(isPasswordManagerTitle('Bitwarden - Vault'), true);
+    assert.equal(isPasswordManagerTitle('1Password 8'), true);
+    assert.equal(isPasswordManagerTitle('Credential Manager'), true);
+    assert.equal(isPasswordManagerTitle('YouTube - Google Chrome'), false);
+});
+
+test('folderLookup resolves custom folders case-insensitively and switch_tab is registered', () => {
+    const tmpRoot = path.join(os.tmpdir(), `ai-companion-folder-test-${Date.now()}`);
+    const targetDir = path.join(tmpRoot, 'Rohith');
+    fs.mkdirSync(targetDir, { recursive: true });
+    try {
+        assert.equal(resolveFolder('rohith', { searchRoots: [tmpRoot] }), targetDir);
+        assert.equal(resolveFolder('rohit', { searchRoots: [tmpRoot] }), targetDir);
+        assert.ok(getTool('switch_tab'), 'Missing switch_tab tool');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 });
