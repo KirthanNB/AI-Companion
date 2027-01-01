@@ -39,15 +39,107 @@ const CredentialService = require('./services/CredentialService');
 const AutomationRunner = require('./core/AutomationRunner');
 const { MemoryService } = require('./core/MemoryService');
 const { buildMemoryContext } = require('./core/ContextBuilder');
-const BrowserAutomationService = require('./services/BrowserAutomationService');
+const PermissionService = require('./core/PermissionService');
+const { AgenticLoop } = require('./core/AgenticLoop');
+const { sanitizeTypedText } = require('./core/sanitize');
+const { BrowserAutomationService } = require('./services/BrowserAutomationService');
+const { DesktopUIAService } = require('./services/DesktopUIAService');
 
 const memoryService = new MemoryService({
   filePath: path.join(app.getPath('userData'), 'memory.json'),
   apiKey: process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || null
 });
 
-const browserService = new BrowserAutomationService({ headless: false });
+const permissionService = new PermissionService({
+  filePath: path.join(app.getPath('userData'), 'permissions.json')
+});
+
+async function promptUserPermission({ capability, detail }) {
+  const { dialog } = require('electron');
+  const titles = {
+    screen_share: 'Screen Share Request',
+    send_message: 'Confirm Message Send',
+    form_submit: 'Confirm Form Submit',
+    file_write: 'Confirm File Write',
+    shell_exec: 'Confirm Shell Command'
+  };
+  const choice = await dialog.showMessageBox(mainWindow || undefined, {
+    type: 'question',
+    buttons: ['Allow Once', 'Always Allow', 'Deny'],
+    defaultId: 2,
+    cancelId: 2,
+    title: `AI Companion — ${titles[capability] || 'Permission Request'}`,
+    message: `Allow Glitch: ${capability}?`,
+    detail: String(detail || '')
+  });
+  if (choice.response === 0) return 'allow_once';
+  if (choice.response === 1) return 'always_allow';
+  return 'deny';
+}
+
+const browserService = new BrowserAutomationService({
+  headless: false,
+  profileDir: path.join(app.getPath('userData'), 'chrome-cdp-profile')
+});
+const desktopUIAService = new DesktopUIAService();
 const automationRunner = new AutomationRunner();
+
+// Double-Escape emergency pause: only registered while an agentic task is active
+let lastEscTimestamp = 0;
+function registerDoubleEscKillSwitch() {
+  try {
+    const { globalShortcut } = require('electron');
+    if (!globalShortcut.isRegistered('Escape')) {
+      globalShortcut.register('Escape', () => {
+        const now = Date.now();
+        if (now - lastEscTimestamp <= 650) {
+          lastEscTimestamp = 0;
+          if (agenticLoop.isActive()) {
+            agenticLoop.pause('Paused immediately by user (double Escape).');
+            console.log('🛑 [Safety] Double Escape detected — pausing agentic task.');
+            if (mainWindow) {
+              mainWindow.webContents.send('voice-status', { state: 'listening', label: 'Paused (Esc×2)' });
+            }
+            if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+              geminiLiveInstance.notify('Task paused immediately because the user pressed Escape twice.');
+            }
+          }
+        } else {
+          lastEscTimestamp = now;
+        }
+      });
+    }
+  } catch {}
+}
+
+function unregisterDoubleEscKillSwitch() {
+  try {
+    const { globalShortcut } = require('electron');
+    if (globalShortcut.isRegistered('Escape')) {
+      globalShortcut.unregister('Escape');
+    }
+  } catch {}
+  lastEscTimestamp = 0;
+}
+
+const agenticLoop = new AgenticLoop({
+  apiKey: process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || null,
+  browserService,
+  desktopUIAService,
+  permissionService,
+  promptPermission: promptUserPermission,
+  onStart: () => registerDoubleEscKillSwitch(),
+  onStop: () => unregisterDoubleEscKillSwitch(),
+  onStep: ({ step, decision }) => {
+    console.log(`🤖 [Agentic Step ${step}]`, decision?.action, decision?.ref || decision?.reason || '');
+    if (mainWindow) {
+      mainWindow.webContents.send('voice-status', {
+        state: 'listening',
+        label: `Step ${step}: ${decision?.action || 'working'}`
+      });
+    }
+  }
+});
 
 automationRunner.on('task-completed', (task) => {
   console.log(`✅ [Task Done] ${task.id} (${task.name})`);
@@ -366,8 +458,52 @@ async function handlePerformAction(event, action) {
       if (!url.startsWith('http')) url = 'https://' + url;
       
       console.log(`Open External: ${url}`);
+      browserService.setLastUrl(url);
       await shell.openExternal(url);
       return "Opened " + url;
+    }
+
+    if (action.type === 'open_folder') {
+      const os = require('os');
+      const raw = String(action.folder || '').trim();
+      const lower = raw.toLowerCase();
+      const home = os.homedir();
+      const folderMap = {
+        downloads: path.join(home, 'Downloads'),
+        download: path.join(home, 'Downloads'),
+        documents: path.join(home, 'Documents'),
+        docs: path.join(home, 'Documents'),
+        desktop: path.join(home, 'Desktop'),
+        pictures: path.join(home, 'Pictures'),
+        photos: path.join(home, 'Pictures'),
+        videos: path.join(home, 'Videos'),
+        music: path.join(home, 'Music'),
+        home
+      };
+      const resolved = folderMap[lower] || path.resolve(raw);
+      if (!fs.existsSync(resolved)) {
+        return `Folder not found: ${resolved}`;
+      }
+      if (action.inNewTab) {
+        const input = getInputService();
+        try {
+          await input.focusWindow('File Explorer');
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+        await input.pressKey('ctrl+t');
+        await new Promise((r) => setTimeout(r, 250));
+        await input.pressKey('ctrl+l');
+        await new Promise((r) => setTimeout(r, 150));
+        await input.paste(resolved);
+        await new Promise((r) => setTimeout(r, 120));
+        await input.pressKey('enter');
+        desktopUIAService.invalidate();
+        return `Opened folder in new Explorer tab: ${resolved}`;
+      }
+      const errMsg = await shell.openPath(resolved);
+      if (errMsg) return `Failed to open folder: ${errMsg}`;
+      desktopUIAService.invalidate();
+      return `Opened folder in File Explorer: ${resolved}`;
     }
 
     if (action.type === 'search') {
@@ -497,14 +633,20 @@ async function handlePerformAction(event, action) {
 
     // Fluent native OS input actions (nut-js)
     if (action.type === 'type') {
+      const cleanText = sanitizeTypedText(action.text);
+      if (!cleanText) return 'Skipped empty text after sanitizing control tokens.';
       const input = getInputService();
-      await input.type(action.text, Boolean(action.pressEnter));
-      return "Typed: " + String(action.text || '').slice(0, 60);
+      await input.type(cleanText, Boolean(action.pressEnter));
+      desktopUIAService.invalidate();
+      return "Typed: " + cleanText.slice(0, 60);
     }
 
     if (action.type === 'paste') {
+      const cleanText = sanitizeTypedText(action.text);
+      if (!cleanText) return 'Skipped empty text after sanitizing control tokens.';
       const input = getInputService();
-      await input.paste(action.text);
+      await input.paste(cleanText);
+      desktopUIAService.invalidate();
       return "Pasted text";
     }
 
@@ -512,6 +654,7 @@ async function handlePerformAction(event, action) {
       const input = getInputService();
       const repeat = Math.max(1, Math.min(10, Number(action.repeat) || 1));
       await input.pressKey(action.key, repeat);
+      desktopUIAService.invalidate();
       return repeat > 1 ? `Pressed ${action.key} (${repeat}x)` : `Pressed ${action.key}`;
     }
 
@@ -537,71 +680,63 @@ async function handlePerformAction(event, action) {
     if (action.type === 'scroll') {
       const input = getInputService();
       await input.scroll(action.direction || 'down', action.amount || 4);
+      desktopUIAService.invalidate();
       return `Scrolled ${action.direction || 'down'}`;
     }
 
     if (action.type === 'focus_window') {
       const input = getInputService();
-      const win = await input.focusWindow(action.title);
-      return win ? `Focused ${win.MainWindowTitle}` : `Window not found: ${action.title}`;
+      const title = String(action.title || '').trim();
+      const explorerAliases = new Set(['downloads', 'download', 'documents', 'docs', 'desktop', 'pictures', 'photos', 'videos', 'music', 'home']);
+      let win = null;
+      try {
+        win = await input.focusWindow(title);
+      } catch (err) {
+        if (explorerAliases.has(title.toLowerCase())) {
+          win = await input.focusWindow('File Explorer');
+        } else {
+          throw err;
+        }
+      }
+      return win ? `Focused ${win.MainWindowTitle}` : `Window not found: ${title}`;
     }
 
-    if (action.type === 'whatsapp_draft') {
-      const contact = String(action.contact || '').trim();
-      const message = String(action.message || '').trim();
-      if (!contact || !message) return 'Error: contact and message are required for whatsapp_draft';
-
-      const input = getInputService();
-      await launchWhatsApp(shell);
-
-      // Poll up to 7s until WhatsApp window is ready
-      const deadline = Date.now() + 7000;
-      let waWin = null;
-      while (Date.now() < deadline) {
-        waWin = await input.findWindow('whatsapp');
-        if (waWin) break;
-        await new Promise(r => setTimeout(r, 300));
+    if (action.type === 'desktop_ui') {
+      const op = String(action.action || 'snapshot').toLowerCase();
+      if (op === 'snapshot') {
+        const snap = await desktopUIAService.snapshot({ windowTitle: action.windowTitle || '' });
+        if (snap.needsVisionFallback) {
+          return `NEEDS_SCREEN_SHARE: ${snap.reason}`;
+        }
+        return `Window: ${snap.windowTitle}\n${snap.tree.slice(0, 2600)}`;
       }
-
-      if (!waWin) {
-        return 'WhatsApp opened, but the window did not appear in time. Wait a moment and ask again.';
+      if (op === 'click_ref') {
+        return await desktopUIAService.clickRef(action.ref);
       }
-
-      await input.focusWindow('whatsapp');
-      await new Promise(r => setTimeout(r, 350));
-
-      // Search & open contact chat
-      await input.pressKey('ctrl+f');
-      await new Promise(r => setTimeout(r, 200));
-      await input.pressKey('ctrl+a');
-      await input.pressKey('backspace');
-      await input.paste(contact);
-      await new Promise(r => setTimeout(r, 850));
-
-      // Select top search result
-      await input.pressKey('down');
-      await new Promise(r => setTimeout(r, 120));
-      await input.pressKey('enter');
-      await new Promise(r => setTimeout(r, 450));
-
-      // Type draft message WITHOUT sending (no Enter)
-      await input.paste(message);
-      pendingWhatsAppDraft = { contact, message, createdAt: Date.now() };
-
-      return `Draft ready in WhatsApp for "${contact}": "${message}". DO NOT send yet — ask the user for permission to send, then call whatsapp_send only if they say yes.`;
+      if (op === 'fill_ref') {
+        return await desktopUIAService.fillRef(action.ref, action.text || '', {
+          pressEnter: Boolean(action.pressEnter)
+        });
+      }
+      return `Unknown desktop_ui action: ${op}`;
     }
 
-    if (action.type === 'whatsapp_send') {
-      if (!pendingWhatsAppDraft || Date.now() - pendingWhatsAppDraft.createdAt > 5 * 60 * 1000) {
-        return 'No active WhatsApp draft to send. Call whatsapp_draft first.';
+    if (action.type === 'agent_task') {
+      agenticLoop.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
+      const result = await agenticLoop.run({
+        goal: action.goal,
+        mode: action.mode || 'browser',
+        windowTitle: action.windowTitle || ''
+      });
+      if (result.status === 'needs_screen_share') {
+        const allowed = await permissionService.check('screen_share', result.summary, promptUserPermission);
+        if (allowed) {
+          setScreenShareActive(true);
+          return `Accessibility IDs were missing (${result.summary}). Screen sharing is now enabled so Glitch can see and guide.`;
+        }
+        return `Accessibility IDs were missing and user denied screen share: ${result.summary}`;
       }
-      const { contact, message } = pendingWhatsAppDraft;
-      const input = getInputService();
-      await input.focusWindow('whatsapp');
-      await new Promise(r => setTimeout(r, 150));
-      await input.pressKey('enter');
-      pendingWhatsAppDraft = null;
-      return `Sent WhatsApp message to "${contact}": "${message}"`;
+      return `${result.status}: ${result.summary}`;
     }
 
     // --- Files & Shell (sandboxed + user confirmation for risky actions) ---
@@ -701,17 +836,12 @@ async function handlePerformAction(event, action) {
       if (visionInterval) {
         return 'Live screen sharing is already active.';
       }
-      const { dialog } = require('electron');
-      const confirm = await dialog.showMessageBox(mainWindow || undefined, {
-        type: 'question',
-        buttons: ['Allow Screen Share', 'Deny'],
-        defaultId: 1,
-        cancelId: 1,
-        title: 'AI Companion — Screen Share Request',
-        message: 'Allow Glitch to share your screen live?',
-        detail: String(action.reason || 'Glitch wants to watch your screen to help with this task.')
-      });
-      if (confirm.response !== 0) {
+      const allowed = await permissionService.check(
+        'screen_share',
+        String(action.reason || 'Glitch wants to watch your screen to help with this task.'),
+        promptUserPermission
+      );
+      if (!allowed) {
         return 'User denied live screen sharing.';
       }
       setScreenShareActive(true);
@@ -841,6 +971,12 @@ function stopBackgroundServices() {
 
 function setScreenShareActive(isActive) {
   const service = getGeminiLiveService();
+
+  // Avoid repeatedly restarting the interval when sharing is already active
+  if (isActive && visionInterval) {
+    return;
+  }
+
   service.setVisionEnabled(Boolean(isActive));
 
   if (mainWindow) {
@@ -849,8 +985,6 @@ function setScreenShareActive(isActive) {
 
   if (isActive) {
     console.log('👁️ Live Screen Share Activated');
-    if (visionInterval) clearInterval(visionInterval);
-
     lastVisionFingerprint = null;
     visionInterval = setInterval(async () => {
       try {

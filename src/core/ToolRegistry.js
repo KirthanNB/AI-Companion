@@ -31,6 +31,21 @@ const TOOLS = [
         }
     },
     {
+        name: 'open_folder',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Open a user folder in File Explorer (downloads, documents, desktop, pictures, videos, music, home, or a full allowed path). Set inNewTab=true to navigate inside an already-open Explorer tab instead of opening a new window.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                folder: { type: 'STRING', description: 'Folder name (e.g. downloads, documents, desktop) or absolute path' },
+                inNewTab: { type: 'BOOLEAN', description: 'If true, opens the folder inside a new tab in the active File Explorer window' }
+            },
+            required: ['folder']
+        }
+    },
+    {
         name: 'launch_app',
         tier: 1,
         execution: 'sync',
@@ -125,16 +140,52 @@ const TOOLS = [
         tier: 2,
         execution: 'background',
         safety: 'safe',
-        description: 'Automate a website in an isolated Playwright browser window without touching the user mouse.',
+        description: 'Automate a website in an isolated Playwright browser using semantic Accessibility Tree refs ([ref: e1]) without touching the user mouse.',
         parameters: {
             type: 'OBJECT',
             properties: {
-                action: { type: 'STRING', description: 'navigate, get_text, click_text, fill, search_google, or close' },
+                action: { type: 'STRING', description: 'navigate, search_google, snapshot, click_ref, fill_ref, press_key, get_text, or close' },
                 url: { type: 'STRING', description: 'URL for navigate action' },
-                selector: { type: 'STRING', description: 'CSS selector for fill action' },
-                text: { type: 'STRING', description: 'Visible text to click or input text for fill/search_google' }
+                ref: { type: 'STRING', description: 'Element ref ID from snapshot (e.g. e1) for click_ref / fill_ref' },
+                text: { type: 'STRING', description: 'Text for fill_ref or search_google' },
+                key: { type: 'STRING', description: 'Key name for press_key (e.g. Enter)' },
+                pressEnter: { type: 'BOOLEAN', description: 'Press Enter after fill_ref' }
             },
             required: ['action']
+        }
+    },
+    {
+        name: 'desktop_ui',
+        tier: 2,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Inspect or interact with the active Windows app using Windows UI Automation (Accessibility Tree refs like [ref: w1]) instead of guessing coordinates.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                action: { type: 'STRING', description: 'snapshot, click_ref, or fill_ref' },
+                windowTitle: { type: 'STRING', description: 'Optional partial window title for snapshot' },
+                ref: { type: 'STRING', description: 'Element ref ID from snapshot (e.g. w1)' },
+                text: { type: 'STRING', description: 'Text for fill_ref' },
+                pressEnter: { type: 'BOOLEAN', description: 'Press Enter after fill_ref' }
+            },
+            required: ['action']
+        }
+    },
+    {
+        name: 'run_agent_task',
+        tier: 2,
+        execution: 'background',
+        safety: 'safe',
+        description: 'Run an autonomous multi-step Observe-Think-Act-Verify task in the background using Accessibility/UIA trees (e.g. play a YouTube video, fill a form, message someone on WhatsApp). Automatically escalates to screen share if semantic UI IDs are missing.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                goal: { type: 'STRING', description: 'Clear user goal to accomplish' },
+                mode: { type: 'STRING', description: 'browser or desktop' },
+                windowTitle: { type: 'STRING', description: 'Optional target desktop window title' }
+            },
+            required: ['goal', 'mode']
         }
     },
     {
@@ -206,39 +257,6 @@ const TOOLS = [
         }
     },
     {
-        name: 'click_at',
-        tier: 1,
-        execution: 'sync',
-        safety: 'safe',
-        description: 'Move mouse smoothly and click on the screen like a human user. Coordinates x/y are normalized 0-1000 (0,0 top-left, 1000,1000 bottom-right).',
-        parameters: {
-            type: 'OBJECT',
-            properties: {
-                x: { type: 'NUMBER', description: 'Normalized X coordinate (0-1000). Omit to click current position.' },
-                y: { type: 'NUMBER', description: 'Normalized Y coordinate (0-1000). Omit to click current position.' },
-                button: { type: 'STRING', description: 'left, right, or middle (default left)' },
-                double: { type: 'BOOLEAN', description: 'True for double-click' }
-            }
-        }
-    },
-    {
-        name: 'drag_and_drop',
-        tier: 1,
-        execution: 'sync',
-        safety: 'safe',
-        description: 'Smoothly drag and drop an element or file between two normalized 0-1000 screen coordinates.',
-        parameters: {
-            type: 'OBJECT',
-            properties: {
-                fromX: { type: 'NUMBER', description: 'Start X (0-1000)' },
-                fromY: { type: 'NUMBER', description: 'Start Y (0-1000)' },
-                toX: { type: 'NUMBER', description: 'Target X (0-1000)' },
-                toY: { type: 'NUMBER', description: 'Target Y (0-1000)' }
-            },
-            required: ['fromX', 'fromY', 'toX', 'toY']
-        }
-    },
-    {
         name: 'scroll',
         tier: 1,
         execution: 'sync',
@@ -265,32 +283,6 @@ const TOOLS = [
                 title: { type: 'STRING', description: 'Partial window title to focus' }
             },
             required: ['title']
-        }
-    },
-    {
-        name: 'whatsapp_draft',
-        tier: 1,
-        execution: 'sync',
-        safety: 'safe',
-        description: 'Open WhatsApp directly, open the specified contact chat, and type the message WITHOUT sending it. Always call this first when asked to message someone on WhatsApp, then ask the user for permission before calling whatsapp_send.',
-        parameters: {
-            type: 'OBJECT',
-            properties: {
-                contact: { type: 'STRING', description: 'Contact name to search and open in WhatsApp (e.g. Rohith)' },
-                message: { type: 'STRING', description: 'Draft message text to type into the chat box (e.g. Are you free?)' }
-            },
-            required: ['contact', 'message']
-        }
-    },
-    {
-        name: 'whatsapp_send',
-        tier: 1,
-        execution: 'sync',
-        safety: 'safe',
-        description: 'Send the currently drafted WhatsApp message. ONLY call this AFTER the user explicitly permits sending it (e.g. says yes, send it, go ahead).',
-        parameters: {
-            type: 'OBJECT',
-            properties: {}
         }
     },
     {

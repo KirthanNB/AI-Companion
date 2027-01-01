@@ -67,14 +67,18 @@ class EnhancedAutomationService {
             '  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);',
             '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
             '}',
-            '"@;',
-            `$h = (Get-Process -Id ${pid}).MainWindowHandle;`,
-            'if ($h -ne [IntPtr]::Zero) { if ([Win32Focus]::IsIconic($h)) { [Win32Focus]::ShowWindowAsync($h, 9) | Out-Null }; [Win32Focus]::SetForegroundWindow($h) | Out-Null }'
-        ].join(' ');
+            '"@',
+            `$h = (Get-Process -Id ${pid} -ErrorAction SilentlyContinue).MainWindowHandle`,
+            'if ($h -and $h -ne [IntPtr]::Zero) {',
+            '  if ([Win32Focus]::IsIconic($h)) { [Win32Focus]::ShowWindowAsync($h, 9) | Out-Null }',
+            '  [Win32Focus]::SetForegroundWindow($h) | Out-Null',
+            '}'
+        ].join('\n');
 
-        await execPromise(`powershell -NoProfile -Command "${ps.replace(/"/g, '\\"')}"`, {
+        const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+        await execPromise(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}`, {
             windowsHide: true,
-            timeout: 4000
+            timeout: 6000
         });
         await new Promise(r => setTimeout(r, 150));
         return win;

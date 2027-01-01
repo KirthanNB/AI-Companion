@@ -151,10 +151,9 @@ class GeminiLiveService extends EventEmitter {
         const basePrompt = [
             "You are 'Glitch', a witty, lightning-fast AI desktop companion.",
             "Reply IMMEDIATELY in ONE short, punchy sentence — never ramble.",
-            "When you need to see buttons, forms, or files to click/drag, call capture_screen first and use normalized 0-1000 coordinates with click_at, drag_and_drop, type_text (with pressEnter), scroll, and press_key.",
-            "To close tabs, ALWAYS use press_key(key='ctrl+w', repeat=N) directly — never guess.",
-            "For WhatsApp messages (e.g. 'Ask Rohith if he is free'): ALWAYS call whatsapp_draft(contact, message) FIRST. It opens WhatsApp, selects the contact, and types the message without sending. Then ask the user for permission. ONLY call whatsapp_send() after the user explicitly permits it.",
-            "Only call request_screen_share(action='start', reason=...) for complex tasks that truly need continuous screen viewing; it asks the user for permission."
+            "TIER 1 FIRST (instant): to open folders like Downloads, Documents, or Desktop, ALWAYS call open_folder directly (use inNewTab=true if asked to open in a new tab). To open a website, call open_url (uses the user's real Chrome). To bring an app to front, call focus_window.",
+            "UI AUTOMATION (YouTube play, WhatsApp Web, forms, native apps): call run_agent_task(goal=..., mode='desktop', windowTitle='Chrome'|'WhatsApp'|...) — it uses Freefall-style Windows UI Automation on the REAL window (PID-bound, InvokePattern/ValuePattern without moving the mouse, readback verification). Never guess pixel coordinates or invent ref IDs.",
+            "Only call request_screen_share(action='start', reason=...) if an app lacks accessibility IDs or truly needs live visual viewing; it asks the user for permission."
         ].join(' ');
         const fullPrompt = this.contextText
             ? `${basePrompt}\n\n${this.contextText}`
@@ -262,24 +261,11 @@ class GeminiLiveService extends EventEmitter {
         try {
             const actionMap = {
                 open_url: () => ({ type: 'open', url: call.args.url }),
+                open_folder: () => ({ type: 'open_folder', folder: call.args.folder, inNewTab: Boolean(call.args.inNewTab) }),
                 google_search: () => ({ type: 'search', query: call.args.query }),
                 launch_app: () => ({ type: 'app', app: call.args.appName }),
                 type_text: () => ({ type: 'type', text: call.args.text, pressEnter: Boolean(call.args.pressEnter) }),
                 press_key: () => ({ type: 'pressKey', key: call.args.key, repeat: call.args.repeat || 1 }),
-                click_at: () => ({
-                    type: 'click',
-                    x: call.args.x,
-                    y: call.args.y,
-                    button: call.args.button || 'left',
-                    double: Boolean(call.args.double)
-                }),
-                drag_and_drop: () => ({
-                    type: 'drag',
-                    fromX: call.args.fromX,
-                    fromY: call.args.fromY,
-                    toX: call.args.toX,
-                    toY: call.args.toY
-                }),
                 scroll: () => ({
                     type: 'scroll',
                     direction: call.args.direction || 'down',
@@ -289,13 +275,19 @@ class GeminiLiveService extends EventEmitter {
                     type: 'focus_window',
                     title: call.args.title
                 }),
-                whatsapp_draft: () => ({
-                    type: 'whatsapp_draft',
-                    contact: call.args.contact,
-                    message: call.args.message
+                desktop_ui: () => ({
+                    type: 'desktop_ui',
+                    action: call.args.action,
+                    windowTitle: call.args.windowTitle || '',
+                    ref: call.args.ref,
+                    text: call.args.text,
+                    pressEnter: Boolean(call.args.pressEnter)
                 }),
-                whatsapp_send: () => ({
-                    type: 'whatsapp_send'
+                run_agent_task: () => ({
+                    type: 'agent_task',
+                    goal: call.args.goal,
+                    mode: call.args.mode || 'browser',
+                    windowTitle: call.args.windowTitle || ''
                 }),
                 create_project: () => ({
                     type: 'project',
@@ -318,8 +310,10 @@ class GeminiLiveService extends EventEmitter {
                     type: 'browser',
                     action: call.args.action,
                     url: call.args.url,
-                    selector: call.args.selector,
-                    text: call.args.text
+                    ref: call.args.ref,
+                    text: call.args.text,
+                    key: call.args.key,
+                    pressEnter: Boolean(call.args.pressEnter)
                 }),
                 memory_save: () => ({
                     type: 'memory_save',

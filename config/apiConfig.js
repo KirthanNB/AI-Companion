@@ -15,11 +15,16 @@ module.exports = {
 
     TASK_MODEL_PRIORITIES: [
         process.env.GEMINI_TASK_MODEL || 'gemini-helium',
-        'gemini-hydrogen',
+        'gemini-4-helium',
+        'gemini-4-hydrogen',
     ],
 
     // Default voice persona for Gemini Live (Female, Expressive)
     DEFAULT_VOICE: process.env.GEMINI_VOICE_NAME || 'Aoede',
+
+    // Default false: use unified Freefall-style Windows UIA on the user's real Chrome & apps.
+    // Set USE_PLAYWRIGHT_CDP=true in .env to re-enable Playwright/CDP browser automation.
+    USE_PLAYWRIGHT_CDP: process.env.USE_PLAYWRIGHT_CDP === 'true',
 
     // Max timestamped vision snapshots retained on disk when DEBUG_VISION=true
     MAX_VISION_FILES: 20,
