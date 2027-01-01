@@ -80,14 +80,61 @@ test('EnhancedAutomationService maps hotkey names to nut-js Key enum values', ()
     assert.throws(() => auto.mapKey('nonexistent_key_xyz'), /Unsupported key name/);
 });
 
-test('ToolRegistry exposes semantic agentic tools instead of brittle macros', () => {
-    for (const name of ['press_key', 'focus_window', 'browser_task', 'desktop_ui', 'run_agent_task']) {
+test('ToolRegistry exposes semantic UIA, Freefall agentic tools, and GoalAgent tools (no hardcoded app recipes)', () => {
+    for (const name of ['ui_list', 'ui_click', 'ui_fill', 'press_key', 'scroll', 'focus_window', 'open_folder', 'browser_task', 'desktop_ui', 'run_agent_task', 'execute_goal', 'respond_to_goal', 'stop_goal']) {
         assert.ok(getTool(name), `Missing tool: ${name}`);
     }
     // Hardcoded WhatsApp macros & blind coordinate tools removed
     for (const removed of ['whatsapp_draft', 'whatsapp_send', 'click_at', 'drag_and_drop']) {
         assert.equal(getTool(removed), null, `Should have removed macro/coord tool: ${removed}`);
     }
+});
+
+test('GoalAgent runs batched Observe -> Think -> ask_user -> respond -> Act -> done loop', async () => {
+    const GoalAgent = require('../src/core/GoalAgent');
+    const decisions = [
+        {
+            reasoning: 'Open app, draft message, and ask user in one batch',
+            actions: [
+                { type: 'launch_app', app: 'whatsapp' },
+                { type: 'type', text: 'Are you free?' },
+                { type: 'ask_user', question: 'Send message?' }
+            ]
+        },
+        {
+            reasoning: 'User approved; send and finish',
+            actions: [
+                { type: 'pressKey', key: 'enter' },
+                { type: 'done', summary: 'Message sent' }
+            ]
+        }
+    ];
+    let idx = 0;
+    const executed = [];
+    const agent = new GoalAgent({
+        apiKey: 'test-key',
+        observe: async () => ({ screenBase64: null, activeWindow: 'Test', openWindows: ['Test'], elements: [] }),
+        executeAction: async (action) => {
+            executed.push(action.type);
+            return 'ok';
+        },
+        logger: () => {}
+    });
+    agent._think = async () => decisions[idx++];
+
+    const asked = new Promise((resolve) => agent.once('ask-user', resolve));
+    const completed = new Promise((resolve) => agent.once('completed', resolve));
+
+    agent.start('Send a message after asking me');
+    const q = await asked;
+    assert.equal(q.question, 'Send message?');
+    assert.equal(agent.getStatus().waitingForUser, true);
+
+    agent.respond('yes, send it');
+    const done = await completed;
+    assert.equal(done.summary, 'Message sent');
+    assert.equal(done.steps, 2);
+    assert.deepEqual(executed, ['launch_app', 'type', 'pressKey']);
 });
 
 test('PermissionService supports allow_once, always_allow, deny, and persistence', async () => {

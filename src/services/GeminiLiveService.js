@@ -152,7 +152,8 @@ class GeminiLiveService extends EventEmitter {
             "You are 'Glitch', a witty, lightning-fast AI desktop companion.",
             "Reply IMMEDIATELY in ONE short, punchy sentence — never ramble.",
             "TIER 1 FIRST (instant): to open folders like Downloads, Documents, or Desktop, ALWAYS call open_folder directly (use inNewTab=true if asked to open in a new tab). To open a website, call open_url (uses the user's real Chrome). To bring an app to front, call focus_window.",
-            "UI AUTOMATION (YouTube play, WhatsApp Web, forms, native apps): call run_agent_task(goal=..., mode='desktop', windowTitle='Chrome'|'WhatsApp'|...) — it uses Freefall-style Windows UI Automation on the REAL window (PID-bound, InvokePattern/ValuePattern without moving the mouse, readback verification). Never guess pixel coordinates or invent ref IDs.",
+            "UI AUTOMATION (YouTube play, WhatsApp Web, forms, native apps): prefer execute_goal(goal) for fast batched multi-step goals (it can pause and ask the user mid-goal via respond_to_goal / stop_goal), or run_agent_task(goal=..., mode='desktop', windowTitle='Chrome'|'WhatsApp'|...) for strict Freefall-style UIA readback verification. Never guess pixel coordinates or invent ref IDs.",
+            "When a goal asks the user a question or requests permission, ask aloud and forward their answer with respond_to_goal(reply). If the user says stop/cancel, call stop_goal().",
             "Only call request_screen_share(action='start', reason=...) if an app lacks accessibility IDs or truly needs live visual viewing; it asks the user for permission."
         ].join(' ');
         const fullPrompt = this.contextText
@@ -266,6 +267,24 @@ class GeminiLiveService extends EventEmitter {
                 launch_app: () => ({ type: 'app', app: call.args.appName }),
                 type_text: () => ({ type: 'type', text: call.args.text, pressEnter: Boolean(call.args.pressEnter) }),
                 press_key: () => ({ type: 'pressKey', key: call.args.key, repeat: call.args.repeat || 1 }),
+                ui_list: () => ({
+                    type: 'ui_list',
+                    windowTitle: call.args.windowTitle || '',
+                    maxElements: call.args.maxElements || 50
+                }),
+                ui_click: () => ({
+                    type: 'ui_click',
+                    name: call.args.name,
+                    controlType: call.args.controlType || '',
+                    windowTitle: call.args.windowTitle || ''
+                }),
+                ui_fill: () => ({
+                    type: 'ui_fill',
+                    name: call.args.name || '',
+                    value: call.args.value,
+                    windowTitle: call.args.windowTitle || '',
+                    pressEnter: Boolean(call.args.pressEnter)
+                }),
                 scroll: () => ({
                     type: 'scroll',
                     direction: call.args.direction || 'down',
@@ -286,8 +305,19 @@ class GeminiLiveService extends EventEmitter {
                 run_agent_task: () => ({
                     type: 'agent_task',
                     goal: call.args.goal,
-                    mode: call.args.mode || 'browser',
+                    mode: call.args.mode || 'desktop',
                     windowTitle: call.args.windowTitle || ''
+                }),
+                execute_goal: () => ({
+                    type: 'execute_goal',
+                    goal: call.args.goal
+                }),
+                respond_to_goal: () => ({
+                    type: 'respond_to_goal',
+                    reply: call.args.reply
+                }),
+                stop_goal: () => ({
+                    type: 'stop_goal'
                 }),
                 create_project: () => ({
                     type: 'project',

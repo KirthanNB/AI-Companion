@@ -257,6 +257,53 @@ const TOOLS = [
         }
     },
     {
+        name: 'ui_list',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Inspect interactive buttons, inputs, tabs, and links via Windows UI Automation API (returns exact names and control types — always prefer this over guessing screenshot coordinates).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                windowTitle: { type: 'STRING', description: 'Optional partial window title (defaults to active foreground window)' },
+                maxElements: { type: 'NUMBER', description: 'Max controls to return (default 50)' }
+            }
+        }
+    },
+    {
+        name: 'ui_click',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Click/invoke a button, link, menu item, tab, or checkbox directly by NAME via Windows UI Automation API (exact, never misses). Falls back to exact control bounds if no API pattern exists.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                name: { type: 'STRING', description: 'Exact or partial visible name / AutomationId of the control' },
+                controlType: { type: 'STRING', description: 'Optional type: Button, TabItem, Hyperlink, MenuItem, CheckBox, RadioButton, ListItem' },
+                windowTitle: { type: 'STRING', description: 'Optional partial window title' }
+            },
+            required: ['name']
+        }
+    },
+    {
+        name: 'ui_fill',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Fill a text field, search box, or form input directly by NAME via Windows UI Automation ValuePattern API (exact, instant). Falls back to exact control bounds + paste.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                name: { type: 'STRING', description: 'Exact or partial label/name of the input field (optional if only one field)' },
+                value: { type: 'STRING', description: 'Text to place into the field' },
+                windowTitle: { type: 'STRING', description: 'Optional partial window title' },
+                pressEnter: { type: 'BOOLEAN', description: 'Optional: press Enter after filling' }
+            },
+            required: ['value']
+        }
+    },
+    {
         name: 'scroll',
         tier: 1,
         execution: 'sync',
@@ -283,6 +330,45 @@ const TOOLS = [
                 title: { type: 'STRING', description: 'Partial window title to focus' }
             },
             required: ['title']
+        }
+    },
+    {
+        name: 'execute_goal',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Hand ANY multi-step or UI goal to the batched GoalAgent reasoning loop (Observe -> Think -> Act -> Verify with live screenshots + Windows UI Automation). Use this for fast batched multi-step goals, asking the user questions mid-goal, and pausing before irreversible actions.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                goal: { type: 'STRING', description: 'The complete user goal in plain natural language' }
+            },
+            required: ['goal']
+        }
+    },
+    {
+        name: 'respond_to_goal',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Pass the user reply/permission back to the paused GoalAgent (e.g. "yes send it", "no cancel", or a missing form field value).',
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                reply: { type: 'STRING', description: 'User reply or permission answer' }
+            },
+            required: ['reply']
+        }
+    },
+    {
+        name: 'stop_goal',
+        tier: 1,
+        execution: 'sync',
+        safety: 'safe',
+        description: 'Cancel the currently running autonomous goal immediately.',
+        parameters: {
+            type: 'OBJECT',
+            properties: {}
         }
     },
     {

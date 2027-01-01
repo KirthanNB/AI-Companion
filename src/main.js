@@ -416,9 +416,9 @@ async function createProjectWorkflow({ name, description, projectType }) {
   };
 }
 
-// Shared fluent desktop input controller (single native nut-js instance, zero Python lag)
+// Shared fluent desktop input controller (single native nut-js instance)
 let inputServiceInstance = null;
-let pendingWhatsAppDraft = null;
+let goalAgentInstance = null;
 
 function getInputService() {
   if (!inputServiceInstance) {
@@ -428,10 +428,99 @@ function getInputService() {
   return inputServiceInstance;
 }
 
+// Observe compact screen (fast upload) + open windows + quick UIA snapshot in parallel
+async function observeDesktopState() {
+  const { captureScreen } = require('./services/ScreenObserver');
+  const uia = require('./services/UIAutomationService');
+  const input = getInputService();
+
+  const capturePromise = (async () => {
+    try {
+      return await captureScreen({ width: 768, height: 432, format: 'jpeg', quality: 60 });
+    } catch {
+      return null;
+    }
+  })();
+
+  const uiaPromise = Promise.race([
+    uia.listElements({ maxElements: 35 }).catch(() => ({ success: false, elements: [] })),
+    new Promise((resolve) => setTimeout(() => resolve({ success: false, elements: [] }), 2500))
+  ]);
+
+  const [screenBase64, windowsList, uiaRes] = await Promise.all([
+    capturePromise,
+    input.getWindows().catch(() => []),
+    uiaPromise
+  ]);
+
+  return {
+    screenBase64,
+    openWindows: windowsList.map(w => w && w.MainWindowTitle).filter(Boolean).slice(0, 15),
+    activeWindow: uiaRes.window || '',
+    elements: uiaRes.success ? (uiaRes.elements || []) : []
+  };
+}
+
+function getGoalAgent() {
+  if (!goalAgentInstance) {
+    const GoalAgent = require('./core/GoalAgent');
+    goalAgentInstance = new GoalAgent({
+      apiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null,
+      observe: observeDesktopState,
+      executeAction: async (act) => {
+        if (act.type === 'wait') {
+          const ms = Math.min(Math.max(Number(act.ms) || 800, 100), 8000);
+          await new Promise(r => setTimeout(r, ms));
+          return `Waited ${ms}ms`;
+        }
+        return await handlePerformAction(null, act);
+      },
+      logger: (msg) => console.log(msg)
+    });
+
+    goalAgentInstance.on('status', (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('voice-status', payload);
+      }
+    });
+
+    goalAgentInstance.on('ask-user', ({ question }) => {
+      if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+        geminiLiveInstance.notify(`Ask the user clearly and wait for their reply: ${question}`);
+      }
+    });
+
+    goalAgentInstance.on('completed', ({ summary }) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('voice-status', { state: 'listening', detail: 'Done' });
+      }
+      if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+        geminiLiveInstance.notify(`Goal completed: ${summary}`);
+      }
+    });
+
+    goalAgentInstance.on('failed', ({ error }) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('voice-status', { state: 'error', detail: error });
+      }
+      if (geminiLiveInstance && geminiLiveInstance.isActive && geminiLiveInstance.isReady) {
+        geminiLiveInstance.notify(`Goal could not finish: ${error}`);
+      }
+    });
+  } else {
+    goalAgentInstance.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
+  }
+  return goalAgentInstance;
+}
+
+// Convert normalized 0-1000 coords to REAL physical screen pixels (fixes Windows DPI scaling!)
 function toScreenCoords(normX, normY) {
-  const { width, height } = require('electron').screen.getPrimaryDisplay().bounds;
-  const x = Math.max(0, Math.min(width - 1, Math.round((Number(normX) / 1000) * width)));
-  const y = Math.max(0, Math.min(height - 1, Math.round((Number(normY) / 1000) * height)));
+  const display = require('electron').screen.getPrimaryDisplay();
+  const scale = display.scaleFactor || 1;
+  const physW = Math.round(display.bounds.width * scale);
+  const physH = Math.round(display.bounds.height * scale);
+  const x = Math.max(0, Math.min(physW - 1, Math.round((Number(normX) / 1000) * physW)));
+  const y = Math.max(0, Math.min(physH - 1, Math.round((Number(normY) / 1000) * physH)));
   return { x, y };
 }
 
@@ -677,6 +766,58 @@ async function handlePerformAction(event, action) {
       return `Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y})`;
     }
 
+    // Semantic Windows UI Automation API actions (preferred over coordinate guessing)
+    if (action.type === 'ui_list') {
+      const uia = require('./services/UIAutomationService');
+      const res = await uia.listElements({
+        windowTitle: action.windowTitle || '',
+        maxElements: action.maxElements || 50
+      });
+      if (!res.success) return `UI list failed: ${res.error}`;
+      const summary = (res.elements || []).map(el => `[${el.controlType}] "${el.name}"`).join('; ');
+      return `Window "${res.window}" controls (${(res.elements || []).length}): ${summary || '(none found)'}`;
+    }
+
+    if (action.type === 'ui_click') {
+      const uia = require('./services/UIAutomationService');
+      const res = await uia.clickElement({
+        name: action.name,
+        controlType: action.controlType || '',
+        windowTitle: action.windowTitle || ''
+      });
+      if (!res.success) return `UI click failed: ${res.error}`;
+      if (!res.invoked && res.hasBounds) {
+        const input = getInputService();
+        await input.click(res.x, res.y, 'left', false);
+        return `Clicked "${res.name}" at exact UIA bounds (${res.x}, ${res.y})`;
+      }
+      return `Invoked "${res.name}" [${res.controlType}] via ${res.method}`;
+    }
+
+    if (action.type === 'ui_fill') {
+      const uia = require('./services/UIAutomationService');
+      const res = await uia.fillElement({
+        name: action.name || '',
+        value: action.value,
+        windowTitle: action.windowTitle || ''
+      });
+      if (!res.success) return `UI fill failed: ${res.error}`;
+      const input = getInputService();
+      if (!res.filled) {
+        if (res.hasBounds) {
+          await input.click(res.x, res.y, 'left', false);
+          await new Promise(r => setTimeout(r, 80));
+        }
+        await input.pressKey('ctrl+a');
+        await input.paste(action.value);
+      }
+      if (action.pressEnter) {
+        await new Promise(r => setTimeout(r, 60));
+        await input.pressKey('enter');
+      }
+      return `Filled "${res.name || 'field'}" via ${res.filled ? res.method : 'bounds+paste'}${action.pressEnter ? ' + Enter' : ''}`;
+    }
+
     if (action.type === 'scroll') {
       const input = getInputService();
       await input.scroll(action.direction || 'down', action.amount || 4);
@@ -725,7 +866,7 @@ async function handlePerformAction(event, action) {
       agenticLoop.setApiKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null);
       const result = await agenticLoop.run({
         goal: action.goal,
-        mode: action.mode || 'browser',
+        mode: action.mode || 'desktop',
         windowTitle: action.windowTitle || ''
       });
       if (result.status === 'needs_screen_share') {
@@ -737,6 +878,24 @@ async function handlePerformAction(event, action) {
         return `Accessibility IDs were missing and user denied screen share: ${result.summary}`;
       }
       return `${result.status}: ${result.summary}`;
+    }
+
+    if (action.type === 'execute_goal') {
+      const agent = getGoalAgent();
+      const res = agent.start(action.goal);
+      if (!res.started) return `Could not start goal: ${res.message}`;
+      return `Reasoning goal started for: "${res.goal}". I will observe the screen + UI tree, act step by step, verify each step, and ask you before irreversible actions.`;
+    }
+
+    if (action.type === 'respond_to_goal') {
+      const agent = getGoalAgent();
+      const res = agent.respond(action.reply);
+      return res.message;
+    }
+
+    if (action.type === 'stop_goal') {
+      const agent = getGoalAgent();
+      return agent.stop() ? 'Goal cancelled.' : 'No active goal to stop.';
     }
 
     // --- Files & Shell (sandboxed + user confirmation for risky actions) ---
@@ -961,6 +1120,10 @@ function stopBackgroundServices() {
       console.warn('Failed to stop GeminiLiveService:', e.message);
     }
     geminiLiveInstance = null;
+  }
+  if (goalAgentInstance) {
+    try { goalAgentInstance.stop(); } catch {}
+    goalAgentInstance = null;
   }
   try {
     const InputController = require('./services/InputController');
