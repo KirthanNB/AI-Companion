@@ -26,6 +26,12 @@ module.exports = {
     // Set USE_PLAYWRIGHT_CDP=true in .env to re-enable Playwright/CDP browser automation.
     USE_PLAYWRIGHT_CDP: process.env.USE_PLAYWRIGHT_CDP === 'true',
 
+    // Dry-run preview mode: logs/returns intended actions without clicking, typing, or running commands
+    DRY_RUN: process.env.DRY_RUN === 'true',
+
+    // Privacy guard: redact/skip screenshots if a password manager window is visible
+    REDACT_PASSWORD_MANAGERS: process.env.REDACT_PASSWORD_MANAGERS !== 'false',
+
     // Max timestamped vision snapshots retained on disk when DEBUG_VISION=true
     MAX_VISION_FILES: 20,
 

@@ -16,9 +16,11 @@ const GeminiLiveService = require('../src/services/GeminiLiveService');
 const PermissionService = require('../src/core/PermissionService');
 const { AgenticLoop } = require('../src/core/AgenticLoop');
 const { formatBrowserElements } = require('../src/services/BrowserAutomationService');
-const { formatUIAElements, DesktopUIAService, validateRef, isRefusedProcess } = require('../src/services/DesktopUIAService');
-const { isPasswordManagerTitle } = require('../src/services/ScreenObserver');
+const { formatUIAElements, DesktopUIAService, validateRef, isRefusedProcess, MAX_READBACK_CHARS, READBACK_STEP_MS, buildSnapshotScript, buildPatternActionScript } = require('../src/services/DesktopUIAService');
+const { isPasswordManagerTitle, findPasswordManagerWindow } = require('../src/services/ScreenObserver');
 const { resolveFolder } = require('../src/core/folderLookup');
+const KillSwitch = require('../src/core/KillSwitch');
+const { TokenTracker } = require('../src/core/TokenTracker');
 const { sanitizeTypedText } = require('../src/core/sanitize');
 const fs = require('node:fs');
 
@@ -393,4 +395,112 @@ test('folderLookup resolves custom folders case-insensitively and switch_tab is 
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+});
+
+test('KillSwitch handles double-Esc timing, human input override, and reset', () => {
+    const ks = new KillSwitch({ windowMs: 1000 });
+    assert.equal(ks.onEscape(1000), false);
+    assert.equal(ks.stopped, false);
+    assert.equal(ks.onEscape(1800), true);
+    assert.equal(ks.stopped, true);
+    assert.match(ks.reason, /Esc/);
+
+    ks.reset();
+    assert.equal(ks.stopped, false);
+    assert.equal(ks.onEscape(1000), false);
+    assert.equal(ks.onEscape(2500), false); // outside 1s window
+    assert.equal(ks.stopped, false);
+
+    assert.equal(ks.onHumanInput('mouse'), true);
+    assert.equal(ks.stopped, true);
+    assert.match(ks.reason, /mouse/);
+});
+
+test('TokenTracker aggregates totals per model and resets cleanly', () => {
+    const tt = new TokenTracker();
+    tt.record('gemini-helium', 400);
+    tt.record('gemini-helium', 250);
+    tt.record('gemini-4-hydrogen', 150);
+    const s = tt.getSummary();
+    assert.equal(s.totalTokens, 800);
+    assert.equal(s.totalCalls, 3);
+    assert.equal(s.byModel['gemini-helium'], 650);
+    assert.equal(s.byModel['gemini-4-hydrogen'], 150);
+    tt.reset();
+    assert.equal(tt.getSummary().totalTokens, 0);
+});
+
+test('DesktopUIAService supports DRY_RUN preview mode and findPasswordManagerWindow', async () => {
+    const uia = new DesktopUIAService({ dryRun: true });
+    uia.refMap.set('w3', { ref: 'w3', role: 'button', name: 'Send', isPassword: false, x: 50, y: 50 });
+    const clickRes = await uia.clickRef('w3');
+    assert.match(clickRes, /^\[DRY-RUN\] Would click/);
+
+    uia.refMap.set('w4', { ref: 'w4', role: 'edit', name: 'Message', isPassword: false, x: 50, y: 50 });
+    const fillRes = await uia.fillRef('w4', 'hello');
+    assert.match(fillRes, /^\[DRY-RUN\] Would fill/);
+
+    assert.equal(findPasswordManagerWindow([{ name: 'Chrome' }, { name: 'Bitwarden Vault' }]), 'Bitwarden Vault');
+    assert.equal(findPasswordManagerWindow([{ name: 'Chrome' }, { name: 'Notepad' }]), null);
+});
+
+test('DesktopUIAService includes CacheRequest, rich metadata, 25ms polling readback, and PostMessage fallback', () => {
+    const snapScript = buildSnapshotScript('Chrome', 80);
+    assert.match(snapScript, /CacheRequest/);
+    assert.match(snapScript, /AutomationIdProperty/);
+    assert.match(snapScript, /HelpTextProperty/);
+    assert.match(snapScript, /HasKeyboardFocusProperty/);
+    assert.match(snapScript, /SplitButton/);
+    assert.match(snapScript, /DataItem/);
+
+    const actScript = buildPatternActionScript({ hwnd: 123, pid: 1, createdAt: '', role: 'button', name: 'OK', x: 10, y: 10, mode: 'click' });
+    assert.match(actScript, /PostMessage/);
+    assert.equal(READBACK_STEP_MS, 25);
+    assert.equal(MAX_READBACK_CHARS, 65536);
+
+    const formatted = formatUIAElements([
+        { ref: 'w1', role: 'button', name: '', automationId: 'btnSubmit', helpText: 'Submit form', hasFocus: true, isModal: true, enabled: true }
+    ]);
+    assert.match(formatted, /\[id: btnSubmit\]/);
+    assert.match(formatted, /\[help: "Submit form"\]/);
+    assert.match(formatted, /\[focused\]/);
+    assert.match(formatted, /\[modal\]/);
+});
+
+test('DesktopUIAService clickByName matches automationId as well as visible name', async () => {
+    const uia = new DesktopUIAService({ dryRun: true });
+    uia.snapshot = async () => {
+        uia.refMap.set('w5', { ref: 'w5', role: 'button', name: '', automationId: 'submitBtn', isPassword: false, x: 10, y: 10 });
+        return {
+            windowTitle: 'Form',
+            elements: [uia.refMap.get('w5')],
+            needsVisionFallback: false
+        };
+    };
+    const res = await uia.clickByName('submitBtn');
+    assert.match(res, /\[DRY-RUN\] Would click button/);
+});
+
+test('Voice never blocks on UI/PowerShell tools and GoalAgent uses UIA-tree-first without gemini-2.5-flash', () => {
+    for (const tool of ['open_folder', 'switch_tab', 'ui_list', 'ui_click', 'ui_fill', 'desktop_ui']) {
+        assert.equal(isBackgroundTool(tool), true, `${tool} should run in background so voice never blocks`);
+    }
+
+    const GoalAgent = require('../src/core/GoalAgent');
+    const agent = new GoalAgent({ apiKey: 'fake' });
+    assert.equal(agent.models.includes('gemini-2.5-flash'), false, 'Should not fall back to gemini-2.5-flash');
+
+    // UIA-tree-first: skips screenshot when >= 3 controls exist
+    assert.equal(agent._shouldAttachScreenshot({
+        screenBase64: 'AAA',
+        elements: [{ name: 'A' }, { name: 'B' }, { name: 'C' }]
+    }), false);
+    // Attaches screenshot when tree is empty/sparse
+    assert.equal(agent._shouldAttachScreenshot({ screenBase64: 'AAA', elements: [{ name: 'OnlyOne' }] }), true);
+    // Attaches screenshot after a failed step
+    agent.history.push({ step: 1, result: 'did nothing' });
+    assert.equal(agent._shouldAttachScreenshot({
+        screenBase64: 'AAA',
+        elements: [{ name: 'A' }, { name: 'B' }, { name: 'C' }]
+    }), true);
 });

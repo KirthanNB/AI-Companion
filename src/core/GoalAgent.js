@@ -5,9 +5,10 @@
 
 const EventEmitter = require('events');
 const { TASK_MODEL_PRIORITIES } = require('../../config/apiConfig');
+const { sharedTokenTracker } = require('./TokenTracker');
 
 const MAX_STEPS = 6;
-const STEP_TIMEOUT_MS = 10000;
+const STEP_TIMEOUT_MS = 25000;
 
 class GoalAgent extends EventEmitter {
     constructor({ apiKey, observe, executeAction, logger = console.log } = {}) {
@@ -16,7 +17,7 @@ class GoalAgent extends EventEmitter {
         this.observe = observe;
         this.executeAction = executeAction;
         this.log = logger;
-        this.models = [...new Set([...TASK_MODEL_PRIORITIES, 'gemini-2.5-flash'])];
+        this.models = [...TASK_MODEL_PRIORITIES];
         this._cachedModel = null;
         this.active = false;
         this.waitingForUser = false;
@@ -209,7 +210,7 @@ ${historyStr || '(none)'}
 RULES:
 - Batch up to 6 obvious sequential actions in ONE turn (example: launch an app, wait 1800ms, press ctrl+f, type the search term, wait 600ms, press enter, type the draft message, then ask_user!).
 - Only pause with ask_user BEFORE irreversible actions (sending a message to someone, submitting a form/order, deleting files). Once history shows the user approved, execute and call done.
-- Prefer ui_click/ui_fill when exact UI control names are listed above, or fast keyboard shortcuts (pressKey) / click (normalized 0-1000) otherwise.
+- ALWAYS prefer ui_click / ui_fill when a matching control name or id is listed in UI CONTROLS (exact, zero missed clicks). Only fall back to click (normalized 0-1000) or keyboard shortcuts if the element is not in UI CONTROLS.
 - When the goal is visibly achieved, include { "type": "done", "summary": "..." }.
 
 ACTIONS:
@@ -234,10 +235,22 @@ STRICT JSON ONLY:
 `.trim();
     }
 
+    _shouldAttachScreenshot(obs) {
+        if (!obs || !obs.screenBase64) return false;
+        const elemCount = Array.isArray(obs.elements) ? obs.elements.length : 0;
+        // UIA-tree-first: skip heavy screenshot when we have a healthy semantic tree
+        if (elemCount < 3) return true;
+        const last = this.history[this.history.length - 1];
+        if (last && /fail|stale|did nothing|not found|invalid/i.test(String(last.result || ''))) {
+            return true;
+        }
+        return false;
+    }
+
     async _think(goal, step, obs) {
         const prompt = this._buildPrompt(goal, step, obs);
         const parts = [{ text: prompt }];
-        if (obs.screenBase64) {
+        if (this._shouldAttachScreenshot(obs)) {
             parts.push({
                 inline_data: {
                     mime_type: 'image/jpeg',
@@ -287,7 +300,8 @@ STRICT JSON ONLY:
                     }
                     const tokens = data?.usageMetadata?.totalTokenCount;
                     if (typeof tokens === 'number') {
-                        this.log(`📊 [GoalAgent:${model}] ${tokens} tokens`);
+                        sharedTokenTracker.record(model, tokens);
+                        this.log(`📊 [GoalAgent:${model}] ${tokens} tokens (session: ${sharedTokenTracker.totalTokens})`);
                     }
                     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
                     const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();

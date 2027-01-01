@@ -4,6 +4,7 @@
 // Escalates to screen sharing only when the target UI does not expose semantic elements.
 
 const { TASK_MODEL_PRIORITIES, USE_PLAYWRIGHT_CDP } = require('../../config/apiConfig');
+const { sharedTokenTracker } = require('./TokenTracker');
 
 const SYSTEM_PROMPT = `You are Glitch's autonomous UI Task Agent.
 You receive a user GOAL and a structured accessibility snapshot of the current browser page or Windows app.
@@ -57,7 +58,8 @@ async function callGeminiTaskModel({ apiKey, models = TASK_MODEL_PRIORITIES, pro
                 const json = await res.json();
                 const tokens = json?.usageMetadata?.totalTokenCount;
                 if (typeof tokens === 'number') {
-                    console.log(`📊 [AgenticLoop:${model}] ${tokens} tokens`);
+                    sharedTokenTracker.record(model, tokens);
+                    console.log(`📊 [AgenticLoop:${model}] ${tokens} tokens (session: ${sharedTokenTracker.totalTokens})`);
                 }
                 const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
                 if (!text) {

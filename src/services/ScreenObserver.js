@@ -53,16 +53,18 @@ function fingerprintDiff(fp1, fp2) {
     return total / (fp1.length * 255);
 }
 
+function findPasswordManagerWindow(sources = []) {
+    for (const src of sources) {
+        if (src && isPasswordManagerTitle(src.name)) {
+            return src.name;
+        }
+    }
+    return null;
+}
+
 /**
- * Captures the primary screen and returns a base64 encoded image, Buffer, or { data, fingerprint, mimeType }.
- * @param {Object} options
- * @param {boolean} options.base64 - If true, returns base64 string. Default true.
- * @param {number} options.width - Thumbnail width. Default 1280.
- * @param {number} options.height - Thumbnail height. Default 720.
- * @param {'jpeg'|'png'} options.format - Image format. Default 'jpeg'.
- * @param {number} options.quality - JPEG quality (0-100). Default 75.
- * @param {boolean} options.includeFingerprint - Return object with pixel fingerprint for deduplication.
- * @returns {Promise<string|Buffer|{data: string|Buffer, fingerprint: Uint8Array, mimeType: string}>}
+ * Captures the primary screen (or a specific target window in Private mode).
+ * Automatically skips capture when a password manager window is visible if redactPasswordManagers is true.
  */
 async function captureScreen({
     base64 = true,
@@ -70,15 +72,37 @@ async function captureScreen({
     height = 720,
     format = 'jpeg',
     quality = 75,
-    includeFingerprint = false
+    includeFingerprint = false,
+    targetWindowTitle = '',
+    redactPasswordManagers = process.env.REDACT_PASSWORD_MANAGERS !== 'false'
 } = {}) {
     try {
+        const types = targetWindowTitle || redactPasswordManagers ? ['window', 'screen'] : ['screen'];
         const sources = await desktopCapturer.getSources({
-            types: ['screen'],
+            types,
             thumbnailSize: { width, height }
         });
 
-        const primarySource = sources[0]; // Assuming primary screen
+        const windowSources = sources.filter((s) => s.id && s.id.startsWith('window:'));
+        if (redactPasswordManagers) {
+            const pmTitle = findPasswordManagerWindow(windowSources);
+            if (pmTitle) {
+                console.warn(`[ScreenObserver] Redacted capture: password manager visible ("${pmTitle}")`);
+                if (includeFingerprint) {
+                    return { data: null, mimeType: 'image/jpeg', fingerprint: null, redacted: true, reason: `Password manager visible: ${pmTitle}` };
+                }
+                return null;
+            }
+        }
+
+        let primarySource = null;
+        if (targetWindowTitle) {
+            const q = String(targetWindowTitle).toLowerCase();
+            primarySource = windowSources.find((s) => String(s.name || '').toLowerCase().includes(q)) || null;
+        }
+        if (!primarySource) {
+            primarySource = sources.find((s) => s.id && s.id.startsWith('screen:')) || sources[0];
+        }
         if (!primarySource) throw new Error("No screen source found.");
 
         const isPng = format === 'png';
@@ -104,4 +128,4 @@ async function captureScreen({
     }
 }
 
-module.exports = { captureScreen, computeFingerprint, fingerprintDiff, isPasswordManagerTitle, PASSWORD_MANAGER_KEYWORDS };
+module.exports = { captureScreen, computeFingerprint, fingerprintDiff, isPasswordManagerTitle, findPasswordManagerWindow, PASSWORD_MANAGER_KEYWORDS };

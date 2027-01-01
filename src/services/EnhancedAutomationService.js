@@ -23,7 +23,7 @@ class EnhancedAutomationService {
         if (process.platform !== 'win32') return [];
         try {
             const { stdout } = await execPromise(
-                `powershell -NoProfile -Command "Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object MainWindowTitle, Id | ConvertTo-Json"`,
+                `powershell -NoProfile -Command "Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Select-Object MainWindowTitle, ProcessName, Id | ConvertTo-Json"`,
                 { windowsHide: true, timeout: 4000 }
             );
             const trimmed = stdout.trim();
@@ -36,8 +36,14 @@ class EnhancedAutomationService {
     }
 
     async findWindow(titlePattern) {
-        const pattern = String(titlePattern || '').toLowerCase();
+        const pattern = String(titlePattern || '').trim().toLowerCase();
         const windows = await this.getWindows();
+        if (pattern === 'file explorer' || pattern === 'explorer') {
+            const byProc = windows.find(w =>
+                w && String(w.ProcessName || '').toLowerCase() === 'explorer' && w.MainWindowTitle
+            );
+            if (byProc) return byProc;
+        }
         return windows.find(w =>
             w && w.MainWindowTitle && w.MainWindowTitle.toLowerCase().includes(pattern)
         ) || null;

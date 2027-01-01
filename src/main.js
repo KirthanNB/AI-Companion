@@ -43,6 +43,8 @@ const PermissionService = require('./core/PermissionService');
 const { AgenticLoop } = require('./core/AgenticLoop');
 const { sanitizeTypedText } = require('./core/sanitize');
 const { resolveFolder } = require('./core/folderLookup');
+const KillSwitch = require('./core/KillSwitch');
+const { sharedTokenTracker } = require('./core/TokenTracker');
 const { BrowserAutomationService } = require('./services/BrowserAutomationService');
 const { DesktopUIAService } = require('./services/DesktopUIAService');
 
@@ -85,18 +87,15 @@ const browserService = new BrowserAutomationService({
 const desktopUIAService = new DesktopUIAService();
 const automationRunner = new AutomationRunner();
 
-// Double-Escape emergency pause: only registered while an agentic task is active
-let lastEscTimestamp = 0;
+const killSwitch = new KillSwitch({ windowMs: 1000 });
 function registerDoubleEscKillSwitch() {
   try {
     const { globalShortcut } = require('electron');
     if (!globalShortcut.isRegistered('Escape')) {
       globalShortcut.register('Escape', () => {
-        const now = Date.now();
-        if (now - lastEscTimestamp <= 650) {
-          lastEscTimestamp = 0;
+        if (killSwitch.onEscape(Date.now())) {
           if (agenticLoop.isActive()) {
-            agenticLoop.pause('Paused immediately by user (double Escape).');
+            agenticLoop.pause(killSwitch.reason || 'Paused immediately by user (double Escape).');
             console.log('🛑 [Safety] Double Escape detected — pausing agentic task.');
             if (mainWindow) {
               mainWindow.webContents.send('voice-status', { state: 'listening', label: 'Paused (Esc×2)' });
@@ -105,8 +104,10 @@ function registerDoubleEscKillSwitch() {
               geminiLiveInstance.notify('Task paused immediately because the user pressed Escape twice.');
             }
           }
-        } else {
-          lastEscTimestamp = now;
+          if (goalAgentInstance && goalAgentInstance.getStatus().active) {
+            goalAgentInstance.stop();
+          }
+          killSwitch.reset();
         }
       });
     }
@@ -120,7 +121,7 @@ function unregisterDoubleEscKillSwitch() {
       globalShortcut.unregister('Escape');
     }
   } catch {}
-  lastEscTimestamp = 0;
+  killSwitch.reset();
 }
 
 const agenticLoop = new AgenticLoop({
@@ -567,12 +568,23 @@ async function handlePerformAction(event, action) {
         } catch {}
       }
       if ((action.inNewTab || explorerOpen) && !wantsNewWindow) {
+        let prevTitle = '';
         try {
-          await input.focusWindow('File Explorer');
+          const focused = await input.focusWindow('File Explorer');
+          prevTitle = focused?.MainWindowTitle || '';
         } catch {}
         await new Promise((r) => setTimeout(r, 150));
         await input.pressKey('ctrl+t');
-        await new Promise((r) => setTimeout(r, 250));
+        // Freefall-style polling: wait up to 1500ms in 50ms steps until new tab updates title (usually ~250-600ms)
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+          try {
+            const w = await input.findWindow('File Explorer');
+            if (w && w.MainWindowTitle && w.MainWindowTitle !== prevTitle) break;
+          } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 120));
         await input.pressKey('ctrl+l');
         await new Promise((r) => setTimeout(r, 150));
         await input.paste(resolved);
@@ -775,43 +787,17 @@ async function handlePerformAction(event, action) {
     }
 
     if (action.type === 'ui_click') {
-      const uia = require('./services/UIAutomationService');
-      const res = await uia.clickElement({
-        name: action.name,
+      return await desktopUIAService.clickByName(action.name, {
         controlType: action.controlType || '',
         windowTitle: action.windowTitle || ''
       });
-      if (!res.success) return `UI click failed: ${res.error}`;
-      if (!res.invoked && res.hasBounds) {
-        const input = getInputService();
-        await input.click(res.x, res.y, 'left', false);
-        return `Clicked "${res.name}" at exact UIA bounds (${res.x}, ${res.y})`;
-      }
-      return `Invoked "${res.name}" [${res.controlType}] via ${res.method}`;
     }
 
     if (action.type === 'ui_fill') {
-      const uia = require('./services/UIAutomationService');
-      const res = await uia.fillElement({
-        name: action.name || '',
-        value: action.value,
-        windowTitle: action.windowTitle || ''
+      return await desktopUIAService.fillByName(action.name || '', action.value, {
+        windowTitle: action.windowTitle || '',
+        pressEnter: Boolean(action.pressEnter)
       });
-      if (!res.success) return `UI fill failed: ${res.error}`;
-      const input = getInputService();
-      if (!res.filled) {
-        if (res.hasBounds) {
-          await input.click(res.x, res.y, 'left', false);
-          await new Promise(r => setTimeout(r, 80));
-        }
-        await input.pressKey('ctrl+a');
-        await input.paste(action.value);
-      }
-      if (action.pressEnter) {
-        await new Promise(r => setTimeout(r, 60));
-        await input.pressKey('enter');
-      }
-      return `Filled "${res.name || 'field'}" via ${res.filled ? res.method : 'bounds+paste'}${action.pressEnter ? ' + Enter' : ''}`;
     }
 
     if (action.type === 'scroll') {
@@ -1127,6 +1113,9 @@ function stopBackgroundServices() {
   } catch {}
   browserService.close().catch(() => {});
   try { desktopUIAService.shutdown(); } catch {}
+  if (sharedTokenTracker.totalCalls > 0) {
+    console.log('📊 [Session Tokens]', JSON.stringify(sharedTokenTracker.getSummary()));
+  }
 }
 
 function setScreenShareActive(isActive) {
@@ -1159,6 +1148,9 @@ function setScreenShareActive(isActive) {
           includeFingerprint: true
         });
 
+        if (frame.redacted || !frame.data) {
+          return;
+        }
         if (lastVisionFingerprint && fingerprintDiff(frame.fingerprint, lastVisionFingerprint) < 0.015) {
           return;
         }

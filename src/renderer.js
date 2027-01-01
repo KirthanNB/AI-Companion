@@ -184,7 +184,8 @@ api.on('play-audio-chunk', async (base64) => {
         };
         
         const now = playbackContext.currentTime;
-        const start = Math.max(now, nextPlayTime);
+        // Small 40ms jitter cushion prevents micro-cutoffs during background CPU work
+        const start = Math.max(now + 0.04, nextPlayTime);
         source.start(start);
         nextPlayTime = start + buffer.duration;
         

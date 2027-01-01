@@ -33,7 +33,7 @@ const TOOLS = [
     {
         name: 'open_folder',
         tier: 1,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Open a user folder in File Explorer using smart local lookup (handles downloads, documents, desktop, or custom names like Rohith). Reuses an open Explorer window in a new tab by default unless newWindow=true.',
         parameters: {
@@ -49,7 +49,7 @@ const TOOLS = [
     {
         name: 'switch_tab',
         tier: 1,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Switch directly to an open browser tab by partial title (e.g. "Classroom", "YouTube", "WhatsApp") using UIA TabItem lookup in ONE step — never guess ctrl+tab or ctrl+1..9.',
         parameters: {
@@ -173,7 +173,7 @@ const TOOLS = [
     {
         name: 'desktop_ui',
         tier: 2,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Inspect or interact with the active Windows app using Windows UI Automation (Accessibility Tree refs like [ref: w1]) instead of guessing coordinates.',
         parameters: {
@@ -275,7 +275,7 @@ const TOOLS = [
     {
         name: 'ui_list',
         tier: 1,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Inspect interactive buttons, inputs, tabs, and links via Windows UI Automation API (returns exact names and control types — always prefer this over guessing screenshot coordinates).',
         parameters: {
@@ -289,7 +289,7 @@ const TOOLS = [
     {
         name: 'ui_click',
         tier: 1,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Click/invoke a button, link, menu item, tab, or checkbox directly by NAME via Windows UI Automation API (exact, never misses). Falls back to exact control bounds if no API pattern exists.',
         parameters: {
@@ -305,7 +305,7 @@ const TOOLS = [
     {
         name: 'ui_fill',
         tier: 1,
-        execution: 'sync',
+        execution: 'background',
         safety: 'safe',
         description: 'Fill a text field, search box, or form input directly by NAME via Windows UI Automation ValuePattern API (exact, instant). Falls back to exact control bounds + paste.',
         parameters: {

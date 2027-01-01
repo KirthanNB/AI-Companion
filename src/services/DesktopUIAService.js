@@ -1,16 +1,18 @@
 // src/services/DesktopUIAService.js
-// Freefall-inspired unified Windows UI Automation (UIA) engine for Chrome & native desktop apps.
-// Features:
-//   1. Target binding by PID + HWND + process creation time (refuses ApplicationFrameHost).
-//   2. Out-of-process UIA patterns (InvokePattern / TogglePattern / SelectionItemPattern /
-//      ExpandCollapsePattern / ValuePattern.SetValue) with NO mouse movement first.
-//   3. IsPassword safety guard (never reads or writes password fields).
-//   4. Readback verification (reports "verified" or "did nothing" after actions).
+// Freefall-grade unified Windows UI Automation (UIA) engine for Chrome & native desktop apps:
+//   1. Persistent PowerShell worker (BelowNormal priority, JSON-lines over stdin/stdout).
+//   2. Single-call CacheRequest (11 pre-cached properties, zero per-node COM thrashing).
+//   3. Rich metadata: AutomationId, HelpText, HasKeyboardFocus, IsModal/IsDialog, SplitButton, DataItem.
+//   4. Out-of-process UIA patterns + Win32 PostMessage no-mouse click fallback.
+//   5. Freefall 25ms polling readback (up to 1000ms) with MAX_READBACK_CHARS = 65_536.
+//   6. Target binding (PID + HWND + createdAt), refuses ApplicationFrameHost & WindowsTerminal, IsPassword guard.
 
-const { execFile, spawn } = require('child_process');
+const { spawn } = require('child_process');
 
-// Refused shared multi-app frames (Freefall safety rule)
 const REFUSED_PROCESS_NAMES = new Set(['ApplicationFrameHost', 'WindowsTerminal']);
+const MAX_READBACK_CHARS = 65536;
+const READBACK_WAIT_MS = 1000;
+const READBACK_STEP_MS = 25;
 
 function isRefusedProcess(procName) {
     return REFUSED_PROCESS_NAMES.has(String(procName || '').trim());
@@ -31,13 +33,17 @@ function formatUIAElements(elements = []) {
     return elements
         .map((el) => {
             const name = el.name ? ` "${String(el.name).replace(/\s+/g, ' ').trim().slice(0, 80)}"` : '';
+            const aid = el.automationId ? ` [id: ${String(el.automationId).slice(0, 32)}]` : '';
+            const help = !el.name && el.helpText ? ` [help: "${String(el.helpText).slice(0, 40)}"]` : '';
             const val = el.isPassword
                 ? ' [password]'
                 : el.value
                     ? ` [value: "${String(el.value).slice(0, 40)}"]`
                     : '';
+            const focus = el.hasFocus ? ' [focused]' : '';
+            const modal = el.isModal ? ' [modal]' : '';
             const state = el.enabled === false ? ' [disabled]' : '';
-            return `- ${el.role || 'control'}${name}${val}${state} [ref: ${el.ref}]`;
+            return `- ${el.role || 'control'}${name}${aid}${help}${val}${focus}${modal}${state} [ref: ${el.ref}]`;
         })
         .join('\n');
 }
@@ -57,7 +63,7 @@ if ('${safeTitle}' -ne '') {
   foreach ($w in $wins) {
     $procName = ''
     try { $procName = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName } catch {}
-    if ($procName -eq 'ApplicationFrameHost') { continue }
+    if ($procName -eq 'ApplicationFrameHost' -or $procName -eq 'WindowsTerminal') { continue }
     if ($w.Current.Name -and $w.Current.Name.ToLower().Contains('${safeTitle}'.ToLower())) {
       $target = $w
       break
@@ -94,43 +100,81 @@ if ($procName -eq 'ApplicationFrameHost' -or $procName -eq 'WindowsTerminal') {
   exit 0
 }
 
-function Collect-Nodes($scopeEl, $types, $limit) {
+# Build ONE CacheRequest (Freefall pattern: avoids ~700 cross-process COM property calls)
+$cacheReq = New-Object System.Windows.Automation.CacheRequest
+$cacheReq.TreeScope = [System.Windows.Automation.TreeScope]::Subtree
+$cacheReq.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::ProcessIdProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::NameProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::HelpTextProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::IsPasswordProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty) | Out-Null
+$cacheReq.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty) | Out-Null
+
+$isModal = $false
+try {
+  $wp = $null
+  if ($target.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) {
+    $isModal = [bool]$wp.Current.IsModal
+  }
+} catch {}
+
+function Collect-CachedNodes($scopeEl, $types, $limit) {
   $conds = $types | ForEach-Object {
     New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $_)
   }
   $orCond = New-Object System.Windows.Automation.OrCondition($conds)
-  $found = $scopeEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $orCond)
+  $scope = $cacheReq.Activate()
+  try {
+    $found = $scopeEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $orCond)
+  } finally {
+    $scope.Dispose()
+  }
+
   $out = @()
   $i = 1
   foreach ($n in $found) {
     if ($i -gt $limit) { break }
-    $cur = $n.Current
-    if ($cur.IsOffscreen) { continue }
-    $rect = $cur.BoundingRectangle
+    $c = $n.Cached
+    if ($c.IsOffscreen) { continue }
+    $rect = $c.BoundingRectangle
     if ($rect.Width -le 0 -or $rect.Height -le 0) { continue }
 
-    $role = $cur.ControlType.ProgrammaticName -replace '^ControlType\.', ''
-    $name = [string]$cur.Name
-    $isPw = [bool]$cur.IsPassword
+    $role = $c.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    $name = [string]$c.Name
+    $aid = [string]$c.AutomationId
+    $help = [string]$c.HelpText
+    $isPw = [bool]$c.IsPassword
     $val = ''
-    if (-not $isPw) {
+    # Value is deliberately NOT cached (Freefall privacy rule: read only for plain non-password fields)
+    if (-not $isPw -and ($role -eq 'Edit' -or $role -eq 'ComboBox')) {
       try {
         $vp = $null
         if ($n.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-          $val = [string]$vp.Current.Value
+          $rawVal = [string]$vp.Current.Value
+          if ($rawVal.Length -le ${MAX_READBACK_CHARS}) { $val = $rawVal }
         }
       } catch {}
     }
 
-    if (-not $name -and -not $val -and -not $isPw) { continue }
+    if (-not $name -and -not $val -and -not $aid -and -not $help -and -not $isPw) { continue }
 
     $out += [pscustomobject]@{
       ref = "w$i"
       role = $role.ToLower()
       name = $name
+      automationId = $aid
+      helpText = $help
       value = $val
       isPassword = $isPw
-      enabled = [bool]$cur.IsEnabled
+      hasFocus = [bool]$c.HasKeyboardFocus
+      isModal = $isModal
+      enabled = [bool]$c.IsEnabled
       x = [int]($rect.X + ($rect.Width / 2))
       y = [int]($rect.Y + ($rect.Height / 2))
       left = [int]$rect.X
@@ -143,10 +187,12 @@ function Collect-Nodes($scopeEl, $types, $limit) {
 
 $interactiveTypes = @(
   [System.Windows.Automation.ControlType]::Button,
+  [System.Windows.Automation.ControlType]::SplitButton,
   [System.Windows.Automation.ControlType]::Edit,
   [System.Windows.Automation.ControlType]::Document,
   [System.Windows.Automation.ControlType]::Hyperlink,
   [System.Windows.Automation.ControlType]::ListItem,
+  [System.Windows.Automation.ControlType]::DataItem,
   [System.Windows.Automation.ControlType]::MenuItem,
   [System.Windows.Automation.ControlType]::TabItem,
   [System.Windows.Automation.ControlType]::CheckBox,
@@ -155,9 +201,8 @@ $interactiveTypes = @(
   [System.Windows.Automation.ControlType]::TreeItem
 )
 
-$items = Collect-Nodes $target $interactiveTypes ${maxItems}
+$items = Collect-CachedNodes $target $interactiveTypes ${maxItems}
 
-# Deep fallback for Chrome / WebView2 / Electron document subtrees
 if ($items.Count -lt 4) {
   $docCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -166,7 +211,7 @@ if ($items.Count -lt 4) {
   $docs = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docCond)
   $deepTypes = $interactiveTypes + @([System.Windows.Automation.ControlType]::Text)
   foreach ($d in $docs) {
-    $deep = Collect-Nodes $d $deepTypes ${maxItems}
+    $deep = Collect-CachedNodes $d $deepTypes ${maxItems}
     if ($deep.Count -gt $items.Count) {
       $items = $deep
       break
@@ -180,6 +225,7 @@ if ($items.Count -lt 4) {
   pid = $targetPid
   hwnd = $targetHwnd
   createdAt = $createdAt
+  isModal = $isModal
   elements = $items
 } | ConvertTo-Json -Depth 4 -Compress
 `;
@@ -223,7 +269,6 @@ if ([bool]$el.Current.IsPassword) {
   exit 0
 }
 
-# Re-check name/role loosely to guard against stale UI shifts
 $actualName = [string]$el.Current.Name
 if ('${safeName}' -ne '' -and $actualName -ne '' -and $actualName -ne '${safeName}' -and -not $actualName.Contains('${safeName}') -and -not '${safeName}'.Contains($actualName)) {
   @{ ok = $false; status = 'stale_target'; method = 'none'; detail = "Expected '${safeName}' but found '$actualName'" } | ConvertTo-Json -Compress
@@ -231,17 +276,38 @@ if ('${safeName}' -ne '' -and $actualName -ne '' -and $actualName -ne '${safeNam
 }
 
 $beforeTitle = ''
+$beforeFocus = ''
 try {
   $win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]${Number(hwnd) || 0})
   if ($win) { $beforeTitle = [string]$win.Current.Name }
+  $fe = [System.Windows.Automation.AutomationElement]::FocusedElement
+  if ($fe) { $beforeFocus = [string]$fe.Current.Name }
 } catch {}
 
 if ('${mode}' -eq 'click') {
   $inv = $null
   if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
     $inv.Invoke()
-    Start-Sleep -Milliseconds 150
-    @{ ok = $true; status = 'verified'; method = 'InvokePattern'; beforeTitle = $beforeTitle } | ConvertTo-Json -Compress
+    $changed = $false
+    $elapsed = 0
+    while ($elapsed -lt ${READBACK_WAIT_MS}) {
+      Start-Sleep -Milliseconds ${READBACK_STEP_MS}
+      $elapsed += ${READBACK_STEP_MS}
+      $afterTitle = ''
+      $afterFocus = ''
+      try {
+        $win2 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]${Number(hwnd) || 0})
+        if ($win2) { $afterTitle = [string]$win2.Current.Name }
+        $fe2 = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($fe2) { $afterFocus = [string]$fe2.Current.Name }
+      } catch {}
+      if (($afterTitle -ne $beforeTitle) -or ($afterFocus -ne $beforeFocus)) {
+        $changed = $true
+        break
+      }
+      if ($elapsed -ge 200) { break }
+    }
+    @{ ok = $true; status = $(if ($changed) { 'verified' } else { 'invoked' }); method = 'InvokePattern'; changed = $changed } | ConvertTo-Json -Compress
     exit 0
   }
   $tog = $null
@@ -255,8 +321,14 @@ if ('${mode}' -eq 'click') {
   $sel = $null
   if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
     $sel.Select()
-    Start-Sleep -Milliseconds 100
-    @{ ok = $true; status = $(if ($sel.Current.IsSelected) { 'verified' } else { 'did_nothing' }); method = 'SelectionItemPattern' } | ConvertTo-Json -Compress
+    $elapsed = 0
+    $selected = $false
+    while ($elapsed -lt 300) {
+      if ($sel.Current.IsSelected) { $selected = $true; break }
+      Start-Sleep -Milliseconds ${READBACK_STEP_MS}
+      $elapsed += ${READBACK_STEP_MS}
+    }
+    @{ ok = $true; status = $(if ($selected) { 'verified' } else { 'did_nothing' }); method = 'SelectionItemPattern' } | ConvertTo-Json -Compress
     exit 0
   }
   $exp = $null
@@ -267,6 +339,35 @@ if ('${mode}' -eq 'click') {
     @{ ok = $true; status = $(if ($a -ne $b) { 'verified' } else { 'did_nothing' }); method = 'ExpandCollapsePattern' } | ConvertTo-Json -Compress
     exit 0
   }
+
+  # Win32 PostMessage no-mouse fallback (Freefall background.rs pattern)
+  if (${Number(hwnd) || 0} -gt 0) {
+    try {
+      if (-not ([System.Management.Automation.PSTypeName]'Win32BgClick').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public struct POINT { public int X; public int Y; }
+public class Win32BgClick {
+  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+"@
+      }
+      $h = [IntPtr]${Number(hwnd)}
+      $cp = New-Object POINT
+      $cp.X = ${Number(x) || 0}
+      $cp.Y = ${Number(y) || 0}
+      [Win32BgClick]::ScreenToClient($h, [ref]$cp) | Out-Null
+      $lparam = [IntPtr]((($cp.Y -band 0xFFFF) -shl 16) -bor ($cp.X -band 0xFFFF))
+      [Win32BgClick]::PostMessage($h, 0x0201, [IntPtr]1, $lparam) | Out-Null
+      Start-Sleep -Milliseconds 30
+      [Win32BgClick]::PostMessage($h, 0x0202, [IntPtr]0, $lparam) | Out-Null
+      @{ ok = $true; status = 'invoked'; method = 'PostMessage' } | ConvertTo-Json -Compress
+      exit 0
+    } catch {}
+  }
+
   @{ ok = $false; status = 'no_pattern'; method = 'none'; detail = "No invoke pattern for ${safeRole}" } | ConvertTo-Json -Compress
   exit 0
 }
@@ -279,9 +380,23 @@ if ('${mode}' -eq 'fill') {
       exit 0
     }
     $vp.SetValue('${safeValue}')
-    Start-Sleep -Milliseconds 120
-    $readback = [string]$vp.Current.Value
-    $matched = $readback.Contains('${safeValue}') -or ('${safeValue}' -eq '' -and $readback -eq '')
+    # Freefall 25ms polling readback (returns on first change; skips huge documents)
+    $matched = $false
+    $readback = ''
+    if ('${safeValue}'.Length -le ${MAX_READBACK_CHARS}) {
+      $elapsed = 0
+      while ($elapsed -lt ${READBACK_WAIT_MS}) {
+        $readback = [string]$vp.Current.Value
+        if ($readback.Contains('${safeValue}') -or ('${safeValue}' -eq '' -and $readback -eq '')) {
+          $matched = $true
+          break
+        }
+        Start-Sleep -Milliseconds ${READBACK_STEP_MS}
+        $elapsed += ${READBACK_STEP_MS}
+      }
+    } else {
+      $matched = $true
+    }
     @{ ok = $true; status = $(if ($matched) { 'verified' } else { 'did_nothing' }); method = 'ValuePattern'; readback = $readback } | ConvertTo-Json -Compress
     exit 0
   }
@@ -291,8 +406,7 @@ if ('${mode}' -eq 'fill') {
 `;
 }
 
-// Persistent PowerShell worker: loads UIAutomation .NET assemblies ONCE at BelowNormal priority
-// so snapshots run in ~100-300ms without spawning a new process or stuttering audio playback.
+// Persistent PowerShell worker at BelowNormal priority (no process spawn CPU spikes!)
 const WORKER_BOOTSTRAP = `
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -390,11 +504,8 @@ class PersistentUIAWorker {
 const sharedWorker = new PersistentUIAWorker();
 
 function runPowerShell(script, timeoutMs = 8000) {
-    if (process.platform !== 'win32') {
-        return Promise.resolve('');
-    }
+    if (process.platform !== 'win32') return Promise.resolve('');
     return sharedWorker.run(script, timeoutMs).catch(() => {
-        // One-shot stdin fallback (never uses -EncodedCommand so Windows CLI length limits cannot trigger)
         return new Promise((resolve, reject) => {
             const child = spawn(
                 'powershell.exe',
@@ -483,11 +594,16 @@ foreach ($t in $tabs) {
 }
 
 class DesktopUIAService {
-    constructor({ execScript = runPowerShell } = {}) {
+    constructor({ execScript = runPowerShell, dryRun = process.env.DRY_RUN === 'true' } = {}) {
         this.execScript = execScript;
+        this.dryRun = dryRun;
         this.refMap = new Map();
-        this.boundTarget = null; // { windowTitle, processName, pid, hwnd, createdAt }
+        this.boundTarget = null;
         this.lastWindowTitle = '';
+    }
+
+    setDryRun(enabled) {
+        this.dryRun = Boolean(enabled);
     }
 
     invalidate() {
@@ -562,6 +678,7 @@ class DesktopUIAService {
 
         return {
             windowTitle: this.lastWindowTitle,
+            isModal: Boolean(parsed.isModal),
             target: this.getBoundTarget(),
             elements,
             tree,
@@ -589,8 +706,10 @@ class DesktopUIAService {
         if (el.isPassword) {
             throw new Error('Blocked: refusing to interact with a password field.');
         }
+        if (this.dryRun) {
+            return `[DRY-RUN] Would click ${el.role} "${el.name}" (${check.ref})`;
+        }
 
-        // 1. Try out-of-process UIA pattern first (NO mouse movement!)
         let patternRes = null;
         if (process.platform === 'win32' && this.boundTarget) {
             try {
@@ -621,11 +740,10 @@ class DesktopUIAService {
 
         if (patternRes && patternRes.ok) {
             this.invalidate();
-            const label = patternRes.status === 'did_nothing' ? 'did nothing' : 'verified';
+            const label = patternRes.status === 'did_nothing' ? 'did nothing' : patternRes.status;
             return `Clicked ${el.role} "${el.name}" (${check.ref}) via ${patternRes.method} [${label}]`;
         }
 
-        // 2. Fallback: click element bounding center only when no invoke pattern exists
         const EnhancedAutomationService = require('./EnhancedAutomationService');
         const input = new EnhancedAutomationService();
         await input.click(el.x, el.y, 'left', false);
@@ -644,10 +762,12 @@ class DesktopUIAService {
         if (el.isPassword) {
             throw new Error('Blocked: refusing to read or write a password field.');
         }
+        if (this.dryRun) {
+            return `[DRY-RUN] Would fill ${el.role} "${el.name}" (${check.ref}) with "${String(text || '').slice(0, 40)}"`;
+        }
 
         const valueStr = String(text || '');
 
-        // 1. Try ValuePattern.SetValue + readback verification (NO mouse movement!)
         let patternRes = null;
         if (process.platform === 'win32' && this.boundTarget) {
             try {
@@ -688,7 +808,6 @@ class DesktopUIAService {
             return `Filled ${el.role} "${el.name}" (${check.ref}) via ValuePattern [${label}]`;
         }
 
-        // 2. Fallback: focus + paste
         const EnhancedAutomationService = require('./EnhancedAutomationService');
         const input = new EnhancedAutomationService();
         await input.click(el.x, el.y, 'left', false);
@@ -702,6 +821,7 @@ class DesktopUIAService {
         this.invalidate();
         return `Filled ${el.role} "${el.name}" (${check.ref}) via paste fallback`;
     }
+
     async switchTab(tabQuery, windowTitle = 'Chrome') {
         const q = String(tabQuery || '').trim();
         if (!q) throw new Error('Tab name is required.');
@@ -717,9 +837,67 @@ class DesktopUIAService {
         return `Switched to tab: ${res.tab}`;
     }
 
+    async clickByName(name, { controlType = '', windowTitle = '', activate = false } = {}) {
+        const q = String(name || '').trim().toLowerCase();
+        if (!q) throw new Error('Control name is required.');
+        const snap = await this.snapshot({ windowTitle });
+        if (snap.needsVisionFallback) {
+            return `NEEDS_SCREEN_SHARE: ${snap.reason}`;
+        }
+        const typeFilter = String(controlType || '').trim().toLowerCase();
+        const match = snap.elements.find((el) => {
+            const nameMatch = String(el.name || '').toLowerCase().includes(q)
+                || String(el.automationId || '').toLowerCase().includes(q);
+            const typeMatch = !typeFilter || String(el.role || '').toLowerCase().includes(typeFilter);
+            return nameMatch && typeMatch;
+        });
+        if (!match) {
+            return `Control not found: "${name}" in "${snap.windowTitle}"`;
+        }
+        const res = await this.clickRef(match.ref);
+        // In File Explorer, a single click only selects a folder ListItem — press Enter to open it
+        const isExplorerListItem = String(snap.target?.processName || '').toLowerCase() === 'explorer'
+            && String(match.role || '').toLowerCase() === 'listitem';
+        if ((activate || isExplorerListItem) && !this.dryRun) {
+            const EnhancedAutomationService = require('./EnhancedAutomationService');
+            const input = new EnhancedAutomationService();
+            await new Promise((r) => setTimeout(r, 80));
+            await input.pressKey('enter');
+            this.invalidate();
+            return `${res} + opened (Enter)`;
+        }
+        return res;
+    }
+
+    async fillByName(name, value, { windowTitle = '', pressEnter = false } = {}) {
+        const q = String(name || '').trim().toLowerCase();
+        const snap = await this.snapshot({ windowTitle });
+        if (snap.needsVisionFallback) {
+            return `NEEDS_SCREEN_SHARE: ${snap.reason}`;
+        }
+        const match = q
+            ? snap.elements.find((el) => String(el.name || '').toLowerCase().includes(q) || String(el.automationId || '').toLowerCase().includes(q))
+            : snap.elements.find((el) => el.role === 'edit' || el.role === 'document' || el.role === 'combobox');
+        if (!match) {
+            return `Input field not found: "${name}" in "${snap.windowTitle}"`;
+        }
+        return await this.fillRef(match.ref, value, { pressEnter });
+    }
+
     shutdown() {
         sharedWorker.shutdown();
     }
 }
 
-module.exports = { DesktopUIAService, formatUIAElements, validateRef, isRefusedProcess, REFUSED_PROCESS_NAMES };
+module.exports = {
+    DesktopUIAService,
+    formatUIAElements,
+    validateRef,
+    isRefusedProcess,
+    REFUSED_PROCESS_NAMES,
+    MAX_READBACK_CHARS,
+    READBACK_WAIT_MS,
+    READBACK_STEP_MS,
+    buildSnapshotScript,
+    buildPatternActionScript
+};
