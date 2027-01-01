@@ -430,10 +430,9 @@ function getInputService() {
   return inputServiceInstance;
 }
 
-// Observe compact screen (fast upload) + open windows + quick UIA snapshot in parallel
+// Observe compact screen (only used when UIA tree is sparse/fails) + open windows + cached DesktopUIAService snapshot in parallel
 async function observeDesktopState() {
   const { captureScreen } = require('./services/ScreenObserver');
-  const uia = require('./services/UIAutomationService');
   const input = getInputService();
 
   const capturePromise = (async () => {
@@ -445,8 +444,8 @@ async function observeDesktopState() {
   })();
 
   const uiaPromise = Promise.race([
-    uia.listElements({ maxElements: 35 }).catch(() => ({ success: false, elements: [] })),
-    new Promise((resolve) => setTimeout(() => resolve({ success: false, elements: [] }), 2500))
+    desktopUIAService.snapshot({ maxItems: 80 }).catch(() => ({ windowTitle: '', elements: [] })),
+    new Promise((resolve) => setTimeout(() => resolve({ windowTitle: '', elements: [] }), 5000))
   ]);
 
   const [screenBase64, windowsList, uiaRes] = await Promise.all([
@@ -458,8 +457,16 @@ async function observeDesktopState() {
   return {
     screenBase64,
     openWindows: windowsList.map(w => w && w.MainWindowTitle).filter(Boolean).slice(0, 15),
-    activeWindow: uiaRes.window || '',
-    elements: uiaRes.success ? (uiaRes.elements || []) : []
+    activeWindow: uiaRes.windowTitle || '',
+    elements: Array.isArray(uiaRes.elements)
+      ? uiaRes.elements.map((el) => ({
+          ref: el.ref,
+          controlType: el.role,
+          name: el.name || el.automationId || el.helpText || '',
+          value: el.value || '',
+          isPassword: Boolean(el.isPassword)
+        }))
+      : []
   };
 }
 

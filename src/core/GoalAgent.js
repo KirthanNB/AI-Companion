@@ -76,6 +76,12 @@ class GoalAgent extends EventEmitter {
             return { started: false, message: 'Missing Gemini API key for GoalAgent.' };
         }
 
+        // Ignore duplicate call for the exact same in-flight goal instead of killing it mid-run
+        if (this.active && this.goal.toLowerCase() === cleanGoal.toLowerCase()) {
+            this.log(`⏳ Goal already running: "${this.goal}"`);
+            return { started: true, alreadyRunning: true, goal: this.goal };
+        }
+
         if (this.active) {
             this.stop();
         }

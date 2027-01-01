@@ -1,6 +1,8 @@
 // src/core/ToolRegistry.js
 // Single source of truth for all tool definitions, execution mode, and safety level.
 
+const { USE_PLAYWRIGHT_CDP } = require('../../config/apiConfig');
+
 const TOOLS = [
     {
         name: 'open_url',
@@ -423,11 +425,13 @@ function requiresConfirmation(name) {
 }
 
 function getGeminiDeclarations() {
-    return TOOLS.map(({ name, description, parameters }) => ({
-        name,
-        description,
-        parameters
-    }));
+    return TOOLS
+        .filter((t) => USE_PLAYWRIGHT_CDP || t.name !== 'browser_task')
+        .map(({ name, description, parameters }) => ({
+            name,
+            description,
+            parameters
+        }));
 }
 
 module.exports = {

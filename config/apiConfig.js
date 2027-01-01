@@ -9,14 +9,15 @@ module.exports = {
         'gemini-live-1',
 
     // Optional background/extra-work models (planning, automation, summaries, multi-step tasks)
+    // Benchmarked order: gemini-4-hydrogen (~9s) -> gemini-4-helium (~12.5s) -> gemini-helium fallback
     TASK_MODEL:
         process.env.GEMINI_TASK_MODEL ||
-        'gemini-helium',
+        'gemini-4-hydrogen',
 
     TASK_MODEL_PRIORITIES: [
-        process.env.GEMINI_TASK_MODEL || 'gemini-helium',
+        process.env.GEMINI_TASK_MODEL || 'gemini-4-hydrogen',
         'gemini-4-helium',
-        'gemini-4-hydrogen',
+        'gemini-helium',
     ],
 
     // Default voice persona for Gemini Live (Female, Expressive)

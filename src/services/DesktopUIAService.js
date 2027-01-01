@@ -340,8 +340,12 @@ if ('${mode}' -eq 'click') {
     exit 0
   }
 
-  # Win32 PostMessage no-mouse fallback (Freefall background.rs pattern)
-  if (${Number(hwnd) || 0} -gt 0) {
+  # Only use Win32 PostMessage for native classic controls; Chromium/Electron/WebView2 ignore
+  # synthetic background mouse messages, so let those fall through to a real pointer click.
+  $targetProc = ''
+  try { $targetProc = (Get-Process -Id ${Number(pid) || 0} -ErrorAction SilentlyContinue).ProcessName.ToLower() } catch {}
+  $isSandboxedBrowser = $targetProc -match 'chrome|msedge|brave|firefox|electron|whatsapp|code'
+  if (${Number(hwnd) || 0} -gt 0 -and -not $isSandboxedBrowser) {
     try {
       if (-not ([System.Management.Automation.PSTypeName]'Win32BgClick').Type) {
         Add-Type -TypeDefinition @"
@@ -565,11 +569,23 @@ if (-not $target) {
   @{ ok = $false; detail = 'Browser window not found' } | ConvertTo-Json -Compress
   exit 0
 }
+$tabStripCond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Tab
+)
+$tabStrip = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $tabStripCond)
 $tabCond = New-Object System.Windows.Automation.PropertyCondition(
   [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
   [System.Windows.Automation.ControlType]::TabItem
 )
-$tabs = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+$tabs = if ($tabStrip) {
+  $tabStrip.FindAll([System.Windows.Automation.TreeScope]::Children, $tabCond)
+} else {
+  $target.FindAll([System.Windows.Automation.TreeScope]::Children, $tabCond)
+}
+if (-not $tabs -or $tabs.Count -eq 0) {
+  $tabs = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond)
+}
 $names = @()
 foreach ($t in $tabs) {
   $n = [string]$t.Current.Name

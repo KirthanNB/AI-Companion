@@ -27,11 +27,11 @@ const fs = require('node:fs');
 test('apiConfig exposes Gemini Live brain, optional task models, and balanced VAD config', () => {
     assert.equal(typeof apiConfig.LIVE_MODEL, 'string');
     assert.equal(apiConfig.LIVE_MODEL, process.env.GEMINI_LIVE_MODEL || 'gemini-live-1');
-    assert.equal(apiConfig.TASK_MODEL, process.env.GEMINI_TASK_MODEL || 'gemini-helium');
+    assert.equal(apiConfig.TASK_MODEL, process.env.GEMINI_TASK_MODEL || 'gemini-4-hydrogen');
     assert.deepEqual(apiConfig.TASK_MODEL_PRIORITIES, [
-        process.env.GEMINI_TASK_MODEL || 'gemini-helium',
+        process.env.GEMINI_TASK_MODEL || 'gemini-4-hydrogen',
         'gemini-4-helium',
-        'gemini-4-hydrogen',
+        'gemini-helium',
     ]);
     assert.equal(typeof apiConfig.DEFAULT_VOICE, 'string');
     assert.ok(apiConfig.VAD_CONFIG.silenceDurationMs >= 100);
@@ -503,4 +503,16 @@ test('Voice never blocks on UI/PowerShell tools and GoalAgent uses UIA-tree-firs
         screenBase64: 'AAA',
         elements: [{ name: 'A' }, { name: 'B' }, { name: 'C' }]
     }), true);
+
+    // Duplicate start() for same in-flight goal should NOT kill the running goal
+    agent.active = true;
+    agent.goal = 'Play lo-fi on YouTube';
+    const dupRes = agent.start('play lo-fi on youtube');
+    assert.equal(dupRes.alreadyRunning, true);
+    assert.equal(agent.active, true);
+    agent.stop();
+
+    // browser_task stays in ToolRegistry but is hidden from Gemini declarations when USE_PLAYWRIGHT_CDP=false
+    const declNames = getGeminiDeclarations().map((d) => d.name);
+    assert.equal(declNames.includes('browser_task'), false);
 });
